@@ -66,6 +66,7 @@ type desktopWindowHost struct {
 	quitting           bool
 	wantQuitAfterClose bool
 	reclaimTimer       *time.Timer
+	reclaimGen         uint64
 }
 
 func newDesktopWindowHost(sess *Session, singleInstance, externalGPUEnv bool) *desktopWindowHost {
@@ -107,6 +108,7 @@ func (h *desktopWindowHost) isQuitting() bool {
 }
 
 func (h *desktopWindowHost) cancelPendingReclaimLocked() {
+	h.reclaimGen++
 	if h.reclaimTimer != nil {
 		h.reclaimTimer.Stop()
 		h.reclaimTimer = nil
@@ -149,11 +151,10 @@ func (h *desktopWindowHost) onWindowClosed(closedWin *mygo.Window) {
 		if delay <= 0 {
 			delay = 300 * time.Millisecond
 		}
-		var t *time.Timer
-		t = time.AfterFunc(delay, func() {
-			h.runReclaimIfHidden(t)
+		gen := h.reclaimGen
+		h.reclaimTimer = time.AfterFunc(delay, func() {
+			h.runReclaimIfHidden(gen)
 		})
-		h.reclaimTimer = t
 	}
 	h.mu.Unlock()
 	h.sess.SetWindowVisible(false)
@@ -168,10 +169,10 @@ func (h *desktopWindowHost) onWindowAllClosed() {
 	}
 }
 
-func (h *desktopWindowHost) runReclaimIfHidden(t *time.Timer) {
+func (h *desktopWindowHost) runReclaimIfHidden(gen uint64) {
 	h.mu.Lock()
-	idle := h.win == nil && !h.quitting && !h.wantQuitAfterClose && h.reclaimTimer == t
-	if h.reclaimTimer == t {
+	idle := h.win == nil && !h.quitting && !h.wantQuitAfterClose && h.reclaimGen == gen
+	if h.reclaimGen == gen {
 		h.reclaimTimer = nil
 	}
 	fn := h.reclaimFn
