@@ -2,6 +2,7 @@ package gui
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -471,7 +472,7 @@ func TestFormalSettingsDraftIsolation(t *testing.T) {
 		t.Fatal("freshly opened settings modal should not be dirty")
 	}
 
-	// Theme and density toggles take immediate effect and persist across CancelSettings.
+	// Theme, density, and render mode toggles take immediate effect and persist across CancelSettings.
 	s.SetTheme(ThemePrefDark)
 	if s.Theme != ThemePrefDark {
 		t.Fatalf("SetTheme did not apply immediately: got %s", s.Theme)
@@ -479,6 +480,10 @@ func TestFormalSettingsDraftIsolation(t *testing.T) {
 	s.SetDensity(DensityPrefCompact)
 	if s.Density != DensityPrefCompact {
 		t.Fatalf("SetDensity did not apply immediately: got %s", s.Density)
+	}
+	s.SetRenderMode(RenderModeSoftware)
+	if s.RenderMode != RenderModeSoftware || s.SettingsDirty() {
+		t.Fatalf("SetRenderMode unexpected state: mode=%s dirty=%v", s.RenderMode, s.SettingsDirty())
 	}
 
 	// Unsaved text edits remain in SettingsDraft only and mark SettingsDirty.
@@ -490,10 +495,10 @@ func TestFormalSettingsDraftIsolation(t *testing.T) {
 		t.Fatal("draft CacheDirInput edit leaked before SaveSettings")
 	}
 
-	// Cancel drops text draft while preserving immediate SetTheme / SetDensity choices.
+	// Cancel drops text draft while preserving immediate SetTheme / SetDensity / SetRenderMode choices.
 	s.CancelSettings()
-	if s.Theme != ThemePrefDark || s.Density != DensityPrefCompact || s.Settings.CacheDir != "/tmp/orig-cache" || s.Modal != ModalNone {
-		t.Fatalf("CancelSettings unexpected state: theme=%s density=%s cache=%s modal=%d", s.Theme, s.Density, s.Settings.CacheDir, s.Modal)
+	if s.Theme != ThemePrefDark || s.Density != DensityPrefCompact || s.RenderMode != RenderModeSoftware || s.Settings.CacheDir != "/tmp/orig-cache" || s.Modal != ModalNone {
+		t.Fatalf("CancelSettings unexpected state: theme=%s density=%s render=%s cache=%s modal=%d", s.Theme, s.Density, s.RenderMode, s.Settings.CacheDir, s.Modal)
 	}
 
 	// Re-open, edit CacheDirInput, SaveSettings commits cleanly.
@@ -532,6 +537,7 @@ func TestPersistClampsWidthsAndCloseAction(t *testing.T) {
 		SidebarWidth: 40,
 		DetailsWidth: 900,
 		CloseAction:  "unknown",
+		RenderMode:   "unknown",
 	}
 	p.sanitize()
 	if p.SidebarWidth != MinSidebarWidth {
@@ -543,11 +549,24 @@ func TestPersistClampsWidthsAndCloseAction(t *testing.T) {
 	if p.CloseAction != CloseActionAsk {
 		t.Fatalf("CloseAction = %q, want %q", p.CloseAction, CloseActionAsk)
 	}
+	if p.RenderMode != RenderModeGPU {
+		t.Fatalf("RenderMode = %q, want %q", p.RenderMode, RenderModeGPU)
+	}
 
 	pZero := UiPersist{}
 	pZero.sanitize()
-	if pZero.SidebarWidth != DefaultSidebarWidth || pZero.DetailsWidth != DefaultDetailsWidth {
-		t.Fatalf("zero widths sanitized to %v / %v, want %v / %v", pZero.SidebarWidth, pZero.DetailsWidth, DefaultSidebarWidth, DefaultDetailsWidth)
+	if pZero.SidebarWidth != DefaultSidebarWidth || pZero.DetailsWidth != DefaultDetailsWidth || pZero.RenderMode != RenderModeGPU {
+		t.Fatalf("zero persist sanitized to %v / %v / %q, want %v / %v / %q", pZero.SidebarWidth, pZero.DetailsWidth, pZero.RenderMode, DefaultSidebarWidth, DefaultDetailsWidth, RenderModeGPU)
+	}
+
+	stateDir := t.TempDir()
+	wantPersist := defaultPersist()
+	wantPersist.RenderMode = RenderModeSoftware
+	if err := SavePersist(stateDir, wantPersist); err != nil {
+		t.Fatal(err)
+	}
+	if loaded := LoadPersist(stateDir); loaded.RenderMode != RenderModeSoftware {
+		t.Fatalf("LoadPersist RenderMode = %q, want %q", loaded.RenderMode, RenderModeSoftware)
 	}
 
 	nodes, wr, _ := fixtureNodes()
@@ -575,6 +594,26 @@ func TestPersistClampsWidthsAndCloseAction(t *testing.T) {
 	s.ChooseCloseAction(CloseActionTray)
 	if !hid || s.CloseAction != CloseActionTray || s.Modal != ModalNone {
 		t.Fatalf("ChooseCloseAction(tray, remember=true): hid=%v pref=%q modal=%d", hid, s.CloseAction, s.Modal)
+	}
+}
+
+func TestApplyRenderModeEnv(t *testing.T) {
+	t.Setenv("MYGO_GPU", "")
+	os.Unsetenv("MYGO_GPU")
+
+	applyRenderModeEnv(RenderModeSoftware, false)
+	if v, ok := os.LookupEnv("MYGO_GPU"); !ok || v != "0" {
+		t.Fatalf("RenderModeSoftware without override: MYGO_GPU=(%q,%v), want (\"0\",true)", v, ok)
+	}
+	applyRenderModeEnv(RenderModeGPU, false)
+	if v, ok := os.LookupEnv("MYGO_GPU"); ok {
+		t.Fatalf("RenderModeGPU without override: MYGO_GPU=(%q,%v), want unset", v, ok)
+	}
+
+	t.Setenv("MYGO_GPU", "1")
+	applyRenderModeEnv(RenderModeSoftware, true)
+	if v, ok := os.LookupEnv("MYGO_GPU"); !ok || v != "1" {
+		t.Fatalf("externalOverride=true modified MYGO_GPU to (%q,%v)", v, ok)
 	}
 }
 

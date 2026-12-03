@@ -72,7 +72,7 @@ Download the archive for your OS/architecture and `SHA256SUMS.txt` directly from
 - **Direct Tailnet Transfers**: Point-to-point node copies with chunked resumable partial files (`.tailfile-partial`), SHA-256 verification, and non-dismissible file conflict prompts (`Overwrite` / `Skip` / `Cancel`, plus `Apply to all`).
 - **Scoped Security**: Reads and writes stay strictly within `--read` / `--write` roots (and Tailscale ACL `tailfile.dev/cap/files` capabilities when present); symlinks escaping shared roots are rejected, and `:8644` rejects browser CORS/Fetch headers (`Origin`, `Sec-Fetch-*`) as well as non-Tailnet `Host` headers.
 - **Native Desktop UI & Responsive Layout**:
-  - Light & Dark themes following system appearance or manual override, plus configurable layout density (`Auto`, `Compact`, `Standard`, `Comfortable`, persisted in `<StateDir>/ui.json`).
+  - Light & Dark themes following system appearance or manual override, configurable layout density (`Auto`, `Compact`, `Standard`, `Comfortable`), and a desktop rendering mode toggle (`GPU` acceleration vs low-memory `Software` rendering, persisted in `<StateDir>/ui.json`).
   - Tabs (`Ctrl/Cmd+T` / `+` device picker, `Ctrl/Cmd+W` or middle-click close, `Ctrl/Cmd+Shift+T`, sidebar middle/right-click open in new tab), collapsible sidebar with lazy-loaded directory tree (`ui.Outline` with configurable single-root flattening and active-folder sync), breadcrumbs, List & Icon views with desktop marquee drag-selection, image/text/PDF previews, built-in UTF-8 plain-text editor (`Ctrl/Cmd+S`, `Ctrl/Cmd+F`, LF/CRLF preservation, read-only viewer on RO nodes), and OS drag-in/drag-out.
   - **5-Node Offline Demo (`tailfile --demo`)**: Built-in sandbox with `alpha` (macOS, RW), `beta` (Windows, RW), `gamma` (Linux, RO), `pixel` (Android, RO), and `phone` (iOS, RO).
 
@@ -120,7 +120,7 @@ tailfile agent --read /srv/share --write /srv/drop
 
 - `--read <paths>` / `--write <paths>`: Comma-separated read/write shared directory roots (default `~/Tailfile` RW)
 - `--read-only`: Disable writes even on default `~/Tailfile`
-- `--net <system\|tsnet>`: Use existing local `tailscaled` (`system`, default); `--net tsnet` (with `--authkey` / `--ephemeral`) is experimental and opt-in only via CLI flags
+- `--net <system\|tsnet>`: Use existing local `tailscaled` (`system`, default); `--net tsnet` (with `--authkey` / `--ephemeral`) is experimental and excluded from default builds unless compiled with `-tags tsnet`
 - `--hostname <name>`, `--state <dir>`, `--port <8644>`, `--local <127.0.0.1:8645>` (`--local` disabled by default)
 - `--authkey <key>` (or `TS_AUTHKEY`), `--owner <login>` (or `TAILFILE_OWNER`): Optional owner login or experimental `tsnet` auth key
 - `--agent <url>` (or `TAILFILE_AGENT`), `--attach-only`, `--token-file <path>`: GUI external-daemon options

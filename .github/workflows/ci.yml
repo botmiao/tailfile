@@ -48,6 +48,10 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: go test -count=1 ./...
+      - name: Vet & Test opt-in tsnet build tag
+        run: |
+          go vet -tags tsnet ./...
+          go test -tags tsnet -count=1 ./internal/agent -run "TestNet|TestStartTsnet"
 
   cross-compile:
     name: Cross-Compile Desktop & Vet Mobile

@@ -11,7 +11,7 @@ Run this verification workflow whenever changing navigation, tabs, read/write sa
 
 ```powershell
 # 1. Explicit-state BFS & bounded path-sandbox checks (fast, pure Go)
-go test -count=1 -v ./internal/gui -run "TestFormal|TestPath|TestFileURI|TestRemoteAncestor|TestSidebarChildren|TestSyncSidebar|TestPersist|TestNewTabBlank"
+go test -count=1 -v ./internal/gui -run "TestFormal|TestPath|TestFileURI|TestRemoteAncestor|TestSidebarChildren|TestSyncSidebar|TestPersist|TestNewTabBlank|TestApplyRenderMode|TestPoll|TestDesktopWindowHost"
 
 # 2. Full headless MyGo UI verification (INV-1..INV-7 against embedded Demo cluster)
 go test -count=1 -v ./internal/gui -run TestVerify
@@ -27,5 +27,5 @@ go test -count=1 ./...
 3. `TestFormalModalAndWriteGating`: Proves read-only nodes disable all write operations and active `ConflictPrompt` preempts overlays and resists Esc/outside dismissal.
 4. `TestFormalPathSandboxBoundedInputs`: Verifies lexical resolution (`CanonicalizeRemote`, `PathIsUnder`, `ParentRemote`, `RemoteAncestorPaths`) blocks `..`, backslash, UNC, and sibling-prefix escapes (`/srv/alpha2` vs `/srv/alpha`).
 5. `TestFormalSettingsDraftIsolation`: Verifies `SettingsDraft` edits do not mutate live session state on `CancelSettings` and commit cleanly on `SaveSettings`.
-6. `TestVerifyINV1..INV8`: Drives rendered desktop (`1220x780`) and mobile (`390x844`) views with `ui.NewTester` against `agent.StartEmbedded(..., Demo: true)`, covering live previews, built-in UTF-8 plain-text editor (`ModalDocEdit`, conflict detection, dirty close guard, read-only viewer), native `ui.Outline` lazy directory tree (folder-only filtering, empty-folder chevron removal, `AutoEnterSingleRoot`, `SyncSidebarTree`, middle-click / right-click open in new tab, keyboard tree nav), middle-click tab close, aligned `+` button, blank New Tab device picker, file transfers, non-dismissible conflicts, mobile drawer/sheets, dark/light themes, and polling suspension when `WindowHidden()`.
+6. `TestVerifyINV1..INV8`: Drives rendered desktop (`1220x780`) and mobile (`390x844`) views with `ui.NewTester` against `agent.StartEmbedded(..., Demo: true)`, covering live previews, built-in UTF-8 plain-text editor (`ModalDocEdit`, conflict detection, dirty close guard, read-only viewer), native `ui.Outline` lazy directory tree (folder-only filtering, empty-folder chevron removal, `AutoEnterSingleRoot`, `SyncSidebarTree`, middle-click / right-click open in new tab, keyboard tree nav), middle-click tab close, aligned `+` button, blank New Tab device picker, file transfers, non-dismissible conflicts, mobile drawer/sheets, dark/light themes, persisted `RenderMode` (`gpu` vs `software`), adaptive polling (`1s` active / `5s` idle with unchanged-snapshot wake skip and suspension when `WindowHidden()`), and `desktopWindowHost` close-to-tray destroy/recreate lifecycle.
 7. `TestFormalDocEditorInvariants`: Verifies read-only gating on `ModalDocEdit`, dirty close guard interception in `SyncOverlays`, and preservation of unsaved buffer edits across `ConflictPrompt` preemption.
