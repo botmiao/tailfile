@@ -27,6 +27,16 @@ type Entry struct {
 	Size       int64     `json:"size"`
 	ModTime    time.Time `json:"modTime"`
 	Mode       string    `json:"mode,omitempty"`
+	Perm       uint32    `json:"perm,omitempty"`
+	ReadOnly   bool      `json:"readOnly,omitempty"`
+}
+
+// ChmodRequest changes POSIX mode bits or Windows read-only attribute on a path.
+type ChmodRequest struct {
+	Node     string  `json:"node,omitempty"`
+	Path     string  `json:"path"`
+	Mode     *uint32 `json:"mode,omitempty"`
+	ReadOnly *bool   `json:"readOnly,omitempty"`
 }
 
 // Listing is a directory listing.
@@ -39,6 +49,7 @@ type Listing struct {
 type Info struct {
 	Name       string   `json:"name"`
 	Version    string   `json:"version"`
+	OS         string   `json:"os,omitempty"`
 	Owner      string   `json:"owner,omitempty"`
 	ReadOnly   bool     `json:"readOnly"`
 	ReadRoots  []string `json:"readRoots"`

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/transfer"
@@ -117,6 +118,16 @@ func (h *desktopWindowHost) cancelPendingReclaimLocked() {
 
 func (h *desktopWindowHost) handleWindowClose(w *mygo.Window, preventDefault func()) {
 	switch DecideWindowClose(h.trayActive, h.isQuitting(), h.sess.CloseAction) {
+	case CloseMinimizeWindow:
+		h.mu.Lock()
+		h.wantQuitAfterClose = false
+		h.mu.Unlock()
+		if preventDefault != nil {
+			preventDefault()
+		}
+		if w != nil {
+			w.Minimize()
+		}
 	case CloseHideToTray:
 		// Let mygo destroy the window on close-to-tray so D3D11 devices and GPU threads are freed.
 		h.mu.Lock()
@@ -182,6 +193,15 @@ func (h *desktopWindowHost) runReclaimIfHidden(gen uint64) {
 	}
 }
 
+func (h *desktopWindowHost) minimizeWindow() {
+	h.mu.Lock()
+	w := h.win
+	h.mu.Unlock()
+	if w != nil {
+		w.Minimize()
+	}
+}
+
 func (h *desktopWindowHost) hideToTray() {
 	h.mu.Lock()
 	w := h.win
@@ -198,7 +218,7 @@ func (h *desktopWindowHost) hideToTray() {
 		go func() { w.Destroy() }()
 		return
 	}
-	w.Hide()
+	w.Minimize()
 	h.sess.SetWindowVisible(false)
 }
 
@@ -208,6 +228,9 @@ func (h *desktopWindowHost) showOrCreateWindow() {
 	w := h.win
 	h.mu.Unlock()
 	if w != nil {
+		if w.IsMinimized() {
+			w.Restore()
+		}
 		w.Show()
 		w.Focus()
 		h.sess.SetWindowVisible(true)
@@ -259,7 +282,7 @@ func (h *desktopWindowHost) createWindow() {
 	win.OnShow(func() { h.sess.SetWindowVisible(true) })
 	win.OnRestore(func() { h.sess.SetWindowVisible(true) })
 	win.OnClosed(func() { h.onWindowClosed(win) })
-	if h.trayActive {
+	if h.singleInstance && runtime.GOOS != "ios" && runtime.GOOS != "android" {
 		win.OnClose(func(e *mygo.CloseEvent) {
 			h.handleWindowClose(win, e.PreventDefault)
 		})
@@ -306,6 +329,8 @@ type viewLocalState struct {
 	listNameDir         string
 	listNameRight       map[string]float32
 	gridItems           []MarqueeItem
+	mkdirDraftRect      MarqueeRect
+	mkdirDraftVisible   bool
 	marquee             marqueeState
 	sidebarOutline      ui.OutlineState[SidebarKey]
 	sidebarSelected     int
@@ -347,15 +372,26 @@ func Run(conn *agent.Conn, opts GUIOptions, singleInstance bool) int {
 		applyRenderModeEnv(mode, externalGPUEnv)
 	}
 	sess.onThemeChange = applyAppThemeSource
+	sess.onRelaunchApp = func() {
+		applyRelaunchRenderModeEnv(sess.RenderMode)
+		mygo.App.Relaunch()
+	}
+	mygo.App.OnQuit(func() {
+		sess.Close()
+		if conn != nil {
+			_ = conn.Close()
+		}
+	})
 	defer sess.Close()
 
 	host := newDesktopWindowHost(sess, singleInstance, externalGPUEnv)
 	sess.SetWake(host.wake)
 	sess.onHideWindow = host.hideToTray
+	sess.onMinimizeWindow = host.minimizeWindow
 	sess.onQuitApp = func() { mygo.App.Quit() }
 
 	mygo.App.WhenReady(func() {
-		if singleInstance {
+		if singleInstance && runtime.GOOS != "ios" && runtime.GOOS != "android" {
 			mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { host.setQuitting(true) })
 			mygo.App.OnQuitCanceled(func() { host.setQuitting(false) })
 			host.trayActive = setupDesktopTray(host.showOrCreateWindow)
@@ -379,6 +415,13 @@ func Run(conn *agent.Conn, opts GUIOptions, singleInstance bool) int {
 
 	mygo.App.Run()
 	return 0
+}
+
+func closeMinimizeLabel() string {
+	if runtime.GOOS == "windows" {
+		return "最小化到任务栏"
+	}
+	return "最小化窗口"
 }
 
 func applyAppThemeSource(pref ThemePref) {
@@ -752,6 +795,9 @@ func (s *Session) viewDesktop(c *ui.Context, pal Palette, metrics LayoutMetrics,
 				if iconBtn(c, "tb-paste", "粘贴", PathClipboard, pal.Foreground, pal.RowHover, !canPaste).Clicked() {
 					s.Paste()
 				}
+				if iconBtn(c, "tb-newfile", "新建文件", PathFilePlus, pal.Foreground, pal.RowHover, !canWrite).Clicked() {
+					s.BeginNewFile()
+				}
 				if iconBtn(c, "tb-mkdir", "新建文件夹", PathFolderPlus, pal.Foreground, pal.RowHover, !canWrite).Clicked() {
 					s.BeginMkdir()
 				}
@@ -828,14 +874,27 @@ func (s *Session) viewDesktop(c *ui.Context, pal Palette, metrics LayoutMetrics,
 						s.BeginGoto()
 					}
 				}
-				ui.Row(c).Width(210).Height(28).AlignItems(ui.Center).Gap(6).Padding(0, 8).Background(pal.Card).BorderWidth(1).BorderColor(pal.Input).Radius(6).Children(func() {
+				var filterFocused bool
+				filterBox := ui.Row(c).Width(210).Height(28).AlignItems(ui.Center).Gap(6).Padding(0, 8).Background(pal.Card).BorderWidth(1).BorderColor(pal.Input).Radius(6)
+				filterBox.Children(func() {
 					StrokeIcon(c, PathSearch, 13, pal.MutedFg)
-					ui.TextInput(c.Key("filter-input"), &s.Filter).Placeholder("筛选当前目录…").Label("筛选当前目录").Bind(&loc.filter).Grow(1).BorderWidth(0).Background(ui.Transparent).Height(24).FontSize(12)
+					fin := ui.TextInputBase(c.Key("filter-input"), &s.Filter).
+						Placeholder("筛选当前目录…").
+						Label("筛选当前目录").
+						Bind(&loc.filter).
+						Grow(1).
+						FillHeight().
+						Padding(0).
+						FontSize(12)
+					filterFocused = fin.Focused()
 				})
+				if filterFocused {
+					filterBox.BorderColor(pal.Ring)
+				}
 			})
 
-			// 4. Conditional Inline Editor Bar (Mkdir / Goto; Rename renders in-place)
-			if s.Editor.Kind == EditorMkdir || s.Editor.Kind == EditorGoto {
+			// 4. Conditional Inline Editor Bar (Goto; Mkdir & Rename render in-place)
+			if s.Editor.Kind == EditorGoto {
 				s.renderInlineEditor(c, pal, loc)
 			}
 
@@ -873,15 +932,11 @@ func (s *Session) viewDesktop(c *ui.Context, pal Palette, metrics LayoutMetrics,
 }
 
 func (s *Session) renderInlineEditor(c *ui.Context, pal Palette, loc *viewLocalState) {
-	label := "新建文件夹"
-	btnLabel := "创建"
-	if s.Editor.Kind == EditorGoto {
-		label = "前往路径"
-		btnLabel = "前往"
-	}
+	label := "前往路径"
+	btnLabel := "前往"
 	ui.Row(c).FillWidth().Padding(8, 12).Gap(8).AlignItems(ui.Center).Background(pal.Accent).BorderWidth(0, 0, 1, 0).BorderColor(pal.Border).Children(func() {
 		ui.Text(c, label).FontSize(12).FontWeight(600).TextColor(pal.AccentFg).Shrink(0)
-		in := ui.TextInput(c.Key("inline-editor-input"), &s.Editor.Text).Label(label).Bind(&loc.editorText).Grow(1).Height(28).FontSize(12)
+		in := ui.TextInput(c.Key("inline-editor-input"), &s.Editor.Text).Label(label).Bind(&loc.editorText).Grow(1).Height(28).Padding(0, 8).FontSize(12)
 		if s.Editor.NeedFocus {
 			in.AutoFocus()
 			s.Editor.NeedFocus = false
@@ -927,9 +982,18 @@ func (s *Session) renderFileBrowser(c *ui.Context, pal Palette, metrics LayoutMe
 	if tab.Err != "" {
 		ui.Column(c).Fill().Center().Gap(10).Padding(24).Children(func() {
 			ui.Text(c, tab.Err).FontSize(13).TextColor(pal.Destructive)
-			if ui.Button(c, "重试").Clicked() {
-				s.Refresh()
-			}
+			ui.Row(c).Gap(8).Children(func() {
+				if ui.Button(c, "重试").Clicked() {
+					s.Refresh()
+				}
+				if n, ok := s.NodeByID(tab.Node); ok && len(n.ReadRoots) > 0 {
+					if root := CanonicalizeRemote(n.ReadRoots[0]); root != "" && CanonicalizeRemote(tab.Path) != root {
+						if ui.Button(c.Key("err-go-root"), "返回根目录").Clicked() {
+							_ = s.Navigate(root)
+						}
+					}
+				}
+			})
 		})
 		return
 	}
@@ -940,13 +1004,19 @@ func (s *Session) renderFileBrowser(c *ui.Context, pal Palette, metrics LayoutMe
 		return
 	}
 
+	loc.mkdirDraftVisible = false
 	if loc.marquee.active && (loc.marquee.node != tab.Node || loc.marquee.path != tab.Path || loc.marquee.viewMode != s.ViewMode) {
 		loc.marquee.active = false
 		loc.marquee.dragging = false
 	}
 
 	entries := s.SortedEntries()
-	if len(entries) == 0 {
+	showCreateDraft := s.isCreateDraftEditor() && !s.Offline && tab.Node != "" && tab.Err == ""
+	if showCreateDraft && s.Editor.NeedFocus {
+		loc.listScroll.Y = 0
+		loc.gridScroll.Y = 0
+	}
+	if len(entries) == 0 && !showCreateDraft {
 		msg := "此文件夹为空"
 		if strings.TrimSpace(s.Filter) != "" {
 			msg = "没有匹配的筛选结果"
@@ -955,18 +1025,21 @@ func (s *Session) renderFileBrowser(c *ui.Context, pal Palette, metrics LayoutMe
 			ui.Column(c).Fill().Center().Gap(8).Children(func() {
 				ui.Text(c, msg).FontSize(13).TextColor(pal.MutedFg)
 				if canWrite && strings.TrimSpace(s.Filter) == "" {
-					ui.Text(c, "可从系统文件管理器直接拖入文件，或点击新建文件夹").FontSize(12).TextColor(pal.MutedFg)
+					ui.Text(c, "可从系统文件管理器直接拖入文件，或点击新建文件 / 新建文件夹").FontSize(12).TextColor(pal.MutedFg)
 				}
 			})
 			return
 		}
 		area := ui.Box(c.Key("empty-browser-area")).Grow(1).FillWidth()
+		area.PopoverMenu(func(m *ui.Menu) {
+			s.buildFolderContextMenu(m, canWrite)
+		})
 		s.attachMarquee(c, pal, metrics, loc, area, &loc.listScroll, entries, metrics.ListRowH, false)
 		area.Children(func() {
 			ui.Column(c).Fill().Center().Gap(8).Children(func() {
 				ui.Text(c, msg).FontSize(13).TextColor(pal.MutedFg)
 				if canWrite && strings.TrimSpace(s.Filter) == "" {
-					ui.Text(c, "可从系统文件管理器直接拖入文件，或点击新建文件夹").FontSize(12).TextColor(pal.MutedFg)
+					ui.Text(c, "可从系统文件管理器直接拖入文件，或点击新建文件 / 新建文件夹").FontSize(12).TextColor(pal.MutedFg)
 				}
 			})
 		})
@@ -993,12 +1066,18 @@ func (s *Session) renderFileBrowser(c *ui.Context, pal Palette, metrics LayoutMe
 		area.Children(func() {
 			ui.Scroll(c.Key("icon-grid-scroll")).Fill().Padding(metrics.GridPad).TrackScroll(&loc.gridScroll).Children(func() {
 				ui.Grid(c).Columns(cols).Gap(metrics.GridGap).Children(func() {
+					if showCreateDraft {
+						s.renderCreateDraftTile(c, pal, metrics, loc, vp.X, vp.Y)
+					}
 					for _, e := range entries {
 						s.renderGridTile(c, pal, metrics, loc, e, canWrite, vp.X, vp.Y)
 					}
 				})
 			})
 			s.renderMarqueeOverlay(c, pal, loc, vp, &loc.gridScroll)
+		})
+		area.PopoverMenu(func(m *ui.Menu) {
+			s.buildFolderContextMenu(m, canWrite)
 		})
 		s.attachMarquee(c, pal, metrics, loc, area, &loc.gridScroll, entries, 0, true)
 		return
@@ -1045,24 +1124,46 @@ func (s *Session) renderFileBrowser(c *ui.Context, pal Palette, metrics LayoutMe
 		*listState = ui.ListState{}
 	}
 	loc.lastListDensity = metrics.Resolved
+	draftOffset := 0
+	if showCreateDraft {
+		draftOffset = 1
+	}
+	draftRowKey, draftRowAriaLabel := "__mkdir_draft__", "新建文件夹"
+	if s.Editor.Kind == EditorNewFile {
+		draftRowKey, draftRowAriaLabel = "__newfile_draft__", "新建文件"
+	}
+	totalRows := len(entries) + draftOffset
 	listState.Key = func(i int) any {
-		if i >= 0 && i < len(entries) {
-			return entries[i].Path
+		if showCreateDraft && i == 0 {
+			return draftRowKey
+		}
+		idx := i - draftOffset
+		if idx >= 0 && idx < len(entries) {
+			return entries[idx].Path
 		}
 		return i
 	}
 	listState.Label = func(i int) string {
-		if i >= 0 && i < len(entries) {
-			return entries[i].Name
+		if showCreateDraft && i == 0 {
+			return draftRowAriaLabel
+		}
+		idx := i - draftOffset
+		if idx >= 0 && idx < len(entries) {
+			return entries[idx].Name
 		}
 		return ""
 	}
 	if mobileTouch {
-		ui.List(c.Key("file-list"), listState, len(entries), func(i int) {
-			if i < 0 || i >= len(entries) {
+		ui.List(c.Key("file-list"), listState, totalRows, func(i int) {
+			if showCreateDraft && i == 0 {
+				s.renderCreateDraftRow(c, pal, metrics, loc, rowH, true)
 				return
 			}
-			e := entries[i]
+			idx := i - draftOffset
+			if idx < 0 || idx >= len(entries) {
+				return
+			}
+			e := entries[idx]
 			s.renderFileRow(c, pal, metrics, loc, e, rowH, canWrite, mobileTouch, 0, 0)
 		}).Grow(1).FillWidth()
 		return
@@ -1077,14 +1178,22 @@ func (s *Session) renderFileBrowser(c *ui.Context, pal Palette, metrics LayoutMe
 	vp := area.Bounds()
 	s.stepMarqueeAutoScroll(c, loc, vp, &loc.listScroll, entries, rowH, false)
 	area.Children(func() {
-		ui.List(c.Key("file-list"), listState, len(entries), func(i int) {
-			if i < 0 || i >= len(entries) {
+		ui.List(c.Key("file-list"), listState, totalRows, func(i int) {
+			if showCreateDraft && i == 0 {
+				s.renderCreateDraftRow(c, pal, metrics, loc, rowH, false)
 				return
 			}
-			e := entries[i]
+			idx := i - draftOffset
+			if idx < 0 || idx >= len(entries) {
+				return
+			}
+			e := entries[idx]
 			s.renderFileRow(c, pal, metrics, loc, e, rowH, canWrite, false, vp.X, vp.W)
 		}).Grow(1).FillWidth().TrackScroll(&loc.listScroll)
 		s.renderMarqueeOverlay(c, pal, loc, vp, &loc.listScroll)
+	})
+	area.PopoverMenu(func(m *ui.Menu) {
+		s.buildFolderContextMenu(m, canWrite)
 	})
 	s.attachMarquee(c, pal, metrics, loc, area, &loc.listScroll, entries, rowH, false)
 }
@@ -1173,6 +1282,9 @@ func (s *Session) attachMarquee(c *ui.Context, pal Palette, metrics LayoutMetric
 			cy := ev.Y + sy
 			var hitEntry *agent.Entry
 			if isGrid {
+				if loc.mkdirDraftVisible && RectContainsPoint(loc.mkdirDraftRect, cx, cy) {
+					return false
+				}
 				for _, it := range loc.gridItems {
 					if RectContainsPoint(it.Rect, cx, cy) {
 						return false
@@ -1180,6 +1292,12 @@ func (s *Session) attachMarquee(c *ui.Context, pal Palette, metrics LayoutMetric
 				}
 			} else if rowH > 0 && cy >= 0 {
 				idx := int(cy / rowH)
+				if s.isCreateDraftEditor() {
+					if idx == 0 {
+						return false
+					}
+					idx--
+				}
 				if idx >= 0 && idx < len(entries) {
 					e := entries[idx]
 					if s.Editor.Kind == EditorRename && s.Editor.TargetPath == e.Path {
@@ -1268,8 +1386,8 @@ func (s *Session) attachMarquee(c *ui.Context, pal Palette, metrics LayoutMetric
 					s.SelectEntry(m.hitEntry.Path, m.pressMods&ui.Cmd != 0, m.pressMods&ui.Shift != 0)
 				}
 			} else {
-				if s.Editor.Kind == EditorRename {
-					s.CommitOrCancelRenameOnBlur()
+				if s.isInPlaceEditor() {
+					s.CommitOrCancelInlineOnBlur()
 				}
 				if m.pressMods&(ui.Cmd|ui.Shift) == 0 {
 					s.ClearSelection()
@@ -1281,12 +1399,12 @@ func (s *Session) attachMarquee(c *ui.Context, pal Palette, metrics LayoutMetric
 	})
 }
 
-func (s *Session) renderInPlaceRenameInput(c *ui.Context, pal Palette, metrics LayoutMetrics, loc *viewLocalState, e agent.Entry, compactGrid, mobileTouch bool) {
+func (s *Session) renderInPlaceEntryInput(c *ui.Context, pal Palette, metrics LayoutMetrics, loc *viewLocalState, kind EditorKind, label string, selEnd int, wrapKey string, compactGrid, mobileTouch bool) {
 	borderCol := pal.Primary
 	if s.Editor.Err != "" {
 		borderCol = pal.Destructive
 	}
-	wrap := ui.Row(c.Key("rename-wrap-" + e.Path)).AlignItems(ui.Center).Gap(4)
+	wrap := ui.Row(c.Key(wrapKey)).AlignItems(ui.Center).Gap(4)
 	if compactGrid {
 		wrap.FillWidth()
 	} else {
@@ -1295,7 +1413,7 @@ func (s *Session) renderInPlaceRenameInput(c *ui.Context, pal Palette, metrics L
 	acted := false
 	wrap.Children(func() {
 		in := ui.TextInput(c.Key("inline-editor-input"), &s.Editor.Text).
-			Label("重命名").
+			Label(label).
 			Bind(&loc.editorText).
 			Background(pal.Card).
 			BorderWidth(1.5).
@@ -1309,7 +1427,7 @@ func (s *Session) renderInPlaceRenameInput(c *ui.Context, pal Palette, metrics L
 		}
 		if s.Editor.NeedFocus {
 			in.AutoFocus()
-			in.SetTextSelection(0, RenameStemRuneLen(e.Name, e.IsDir))
+			in.SetTextSelection(0, selEnd)
 			s.Editor.NeedFocus = false
 		}
 		if in.Changed() && s.Editor.Err != "" {
@@ -1330,8 +1448,52 @@ func (s *Session) renderInPlaceRenameInput(c *ui.Context, pal Palette, metrics L
 			acted = true
 		}
 	})
-	if !acted && s.Editor.Kind == EditorRename && (wrap.PressedOutside() || wrap.FocusLeft()) {
-		s.CommitOrCancelRenameOnBlur()
+	if !acted && s.Editor.Kind == kind && (wrap.PressedOutside() || wrap.FocusLeft()) {
+		s.CommitOrCancelInlineOnBlur()
+	}
+}
+
+func (s *Session) renderInPlaceRenameInput(c *ui.Context, pal Palette, metrics LayoutMetrics, loc *viewLocalState, e agent.Entry, compactGrid, mobileTouch bool) {
+	s.renderInPlaceEntryInput(c, pal, metrics, loc, EditorRename, "重命名", RenameStemRuneLen(e.Name, e.IsDir), "rename-wrap-"+e.Path, compactGrid, mobileTouch)
+}
+
+func (s *Session) createDraftSpec() (kind EditorKind, rowKey, tileKey, label, wrapKey string, fileKind FileKind, selEnd int) {
+	if s.Editor.Kind == EditorNewFile {
+		return EditorNewFile, "row-__newfile_draft__", "tile-__newfile_draft__", "新建文件", "newfile-wrap", ClassifyFile(s.Editor.Text, false), RenameStemRuneLen(s.Editor.Text, false)
+	}
+	return EditorMkdir, "row-__mkdir_draft__", "tile-__mkdir_draft__", "新建文件夹", "mkdir-wrap", FileFolder, utf8.RuneCountInString(s.Editor.Text)
+}
+
+func (s *Session) renderCreateDraftRow(c *ui.Context, pal Palette, metrics LayoutMetrics, loc *viewLocalState, rowH float32, mobileTouch bool) {
+	kind, rowKey, _, label, wrapKey, fileKind, selEnd := s.createDraftSpec()
+	row := ui.Row(c.Key(rowKey)).Height(rowH).FillWidth().Padding(0, metrics.ListPadX).Gap(metrics.ListGap).AlignItems(ui.Center).Background(pal.Selection)
+	row.Label(label).Role(ui.RoleListItem)
+	row.Children(func() {
+		TypedFileIcon(c, fileKind, metrics.ListIconSize)
+		s.renderInPlaceEntryInput(c, pal, metrics, loc, kind, label, selEnd, wrapKey, false, mobileTouch)
+		if !mobileTouch {
+			ui.Text(c, "--").Width(metrics.ListSizeColW).TextAlign(ui.End).FontSize(12).TextColor(pal.MutedFg).SingleLine()
+			ui.Text(c, "--").Width(metrics.ListTimeColW).TextAlign(ui.End).FontSize(12).TextColor(pal.MutedFg).SingleLine()
+		}
+	})
+}
+
+func (s *Session) renderCreateDraftTile(c *ui.Context, pal Palette, metrics LayoutMetrics, loc *viewLocalState, gridVPX, gridVPY float32) {
+	kind, _, tileKey, label, wrapKey, fileKind, selEnd := s.createDraftSpec()
+	tile := ui.Column(c.Key(tileKey)).Size(metrics.GridTileW, metrics.GridTileH).Padding(metrics.GridTilePadV, metrics.GridTilePadH).Gap(metrics.GridTilePadH).Radius(8).AlignItems(ui.Center).Justify(ui.Center).Background(pal.Selection)
+	tile.Label(label).Role(ui.RoleListItem)
+	tile.Children(func() {
+		TypedFileIcon(c, fileKind, metrics.GridIconSize)
+		s.renderInPlaceEntryInput(c, pal, metrics, loc, kind, label, selEnd, wrapKey, true, false)
+	})
+	if tb := tile.Bounds(); tb.W > 0 && tb.H > 0 {
+		loc.mkdirDraftRect = MarqueeRect{
+			X: tb.X - gridVPX + loc.gridScroll.X,
+			Y: tb.Y - gridVPY + loc.gridScroll.Y,
+			W: tb.W,
+			H: tb.H,
+		}
+		loc.mkdirDraftVisible = true
 	}
 }
 
@@ -1487,6 +1649,37 @@ func (s *Session) renderGridTile(c *ui.Context, pal Palette, metrics LayoutMetri
 	}
 }
 
+func (s *Session) buildFolderContextMenu(m *ui.Menu, canWrite bool) {
+	if m.Item("新建文件").Disabled(!canWrite).Chosen() {
+		s.BeginNewFile()
+	}
+	if m.Item("新建文件夹").Disabled(!canWrite).Chosen() {
+		s.BeginMkdir()
+	}
+	canPaste := canWrite && s.Clipboard != nil && len(s.Clipboard.Paths) > 0
+	if m.Item("粘贴").Disabled(!canPaste).Shortcut(ui.Cmd, ui.KeyV).Chosen() {
+		s.Paste()
+	}
+	m.Separator()
+	if m.Item("刷新").Shortcut(ui.Cmd, ui.KeyR).Chosen() {
+		s.Refresh()
+	}
+	if m.Item("全选").Disabled(len(s.SortedEntries()) == 0).Shortcut(ui.Cmd, ui.KeyA).Chosen() {
+		s.SelectAll()
+	}
+	m.Separator()
+	if m.Item("列表视图").Checked(s.ViewMode == ViewList).Chosen() {
+		s.SetViewMode(ViewList)
+	}
+	if m.Item("图标视图").Checked(s.ViewMode == ViewIcons).Chosen() {
+		s.SetViewMode(ViewIcons)
+	}
+	m.Separator()
+	if m.Item("前往路径").Shortcut(ui.Cmd, ui.KeyL).Chosen() {
+		s.BeginGoto()
+	}
+}
+
 func (s *Session) buildEntryContextMenu(m *ui.Menu, e agent.Entry, canWrite bool) {
 	tab := s.Active()
 	if !tab.Selected[e.Path] {
@@ -1508,15 +1701,15 @@ func (s *Session) buildEntryContextMenu(m *ui.Menu, e agent.Entry, canWrite bool
 		s.CopySelected()
 	}
 	canPaste := canWrite && s.Clipboard != nil && len(s.Clipboard.Paths) > 0
-	if m.Item("粘贴到此目录").Disabled(!canPaste).Shortcut(ui.Cmd, ui.KeyV).Chosen() {
+	if m.Item("粘贴").Disabled(!canPaste).Shortcut(ui.Cmd, ui.KeyV).Chosen() {
 		s.Paste()
 	}
 	m.Separator()
-	if m.Item("新建文件夹").Disabled(!canWrite).Chosen() {
-		s.BeginMkdir()
-	}
 	if m.Item("重命名").Disabled(!canWrite).Shortcut(0, ui.KeyF2).Chosen() {
 		s.BeginRename()
+	}
+	if m.Item("修改权限…").Disabled(!canWrite || e.IsSymlink).Chosen() {
+		s.BeginPermissions()
 	}
 	if m.Item("删除").Disabled(!canWrite).Shortcut(0, ui.KeyDelete).Chosen() {
 		s.BeginDelete()
@@ -1597,11 +1790,20 @@ func (s *Session) renderDetailsPane(c *ui.Context, pal Palette, metrics LayoutMe
 			}
 		}
 
+		var nodeOS string
+		if n, ok := s.NodeByID(tab.Node); ok {
+			nodeOS = ResolveNodeOS(n.OS, n.ID, n.Name)
+		} else if s.Info != nil && s.Info.OS != "" {
+			nodeOS = s.Info.OS
+		}
+		permPlat := PermPlatformForOS(nodeOS)
+
 		ui.Column(c).Gap(metrics.DetailsMetaGap).Children(func() {
 			if !e.IsDir {
 				detailRow(c, "大小", FormatSize(e.Size), pal)
 			}
 			detailRow(c, "修改时间", FormatTime(e.ModTime), pal)
+			detailRow(c, "权限", FormatEntryPermSummary(e, permPlat), pal)
 			detailRow(c, "路径", e.Path, pal)
 		})
 
@@ -1627,6 +1829,9 @@ func (s *Session) renderDetailsPane(c *ui.Context, pal Palette, metrics LayoutMe
 			}
 			if ui.Button(c.Key("det-rename"), "重命名").Disabled(!canWrite).Height(30).Padding(0, 10).FontSize(12).Clicked() {
 				s.BeginRename()
+			}
+			if ui.Button(c.Key("det-perms"), "修改权限").Disabled(!canWrite || e.IsSymlink).Height(30).Padding(0, 10).FontSize(12).Clicked() {
+				s.BeginPermissions()
 			}
 			if ui.Button(c.Key("det-delete"), "删除").Disabled(!canWrite).Height(30).Padding(0, 10).FontSize(12).Clicked() {
 				s.BeginDelete()
@@ -1733,7 +1938,7 @@ func (s *Session) renderStatusBar(c *ui.Context, pal Palette, tab *Tab) {
 		}
 		ui.Text(c, left).FontSize(11).TextColor(pal.MutedFg)
 
-		if s.Editor.Kind == EditorRename && s.Editor.Err != "" {
+		if s.isInPlaceEditor() && s.Editor.Err != "" {
 			ui.Text(c, s.Editor.Err).FontSize(11).TextColor(pal.Destructive).Grow(1).SingleLine().Ellipsis("…")
 		} else if s.StatusMsg != "" {
 			col := pal.MutedFg
@@ -1872,6 +2077,12 @@ func (s *Session) renderModals(c *ui.Context, pal Palette, metrics LayoutMetrics
 		return
 	}
 
+	// 4. Permissions Editor Modal
+	if s.Modal == ModalPermissions {
+		s.renderPermissionsModal(c, pal)
+		return
+	}
+
 	// 4. Settings Modal
 	if s.Modal == ModalSettings {
 		s.settingsModalOpen = true
@@ -1929,38 +2140,19 @@ func (s *Session) renderModals(c *ui.Context, pal Palette, metrics LayoutMetrics
 				})
 
 				if runtime.GOOS != "ios" && runtime.GOOS != "android" {
-					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, "关闭窗口").Width(90).FontSize(12).TextColor(pal.MutedFg)
-						for _, opt := range []struct {
-							pref  CloseActionPref
-							label string
-						}{
-							{CloseActionAsk, "每次询问"},
-							{CloseActionTray, "最小化到托盘"},
-							{CloseActionQuit, "直接退出"},
-						} {
-							b := ui.Button(c.Key("close-pref-"+string(opt.pref)), opt.label).FontSize(12).Padding(4, 10)
-							if s.CloseAction == opt.pref {
-								b.Background(pal.Primary).TextColor(pal.PrimaryFg)
-							}
-							if b.Clicked() {
-								s.SetCloseAction(opt.pref)
-							}
-						}
-					})
-
 					ui.Row(c).Gap(8).AlignItems(ui.Start).Children(func() {
-						ui.Text(c, "渲染模式").Width(90).Padding(4, 0, 0, 0).FontSize(12).TextColor(pal.MutedFg).Shrink(0)
-						ui.Column(c).Grow(1).Gap(4).Children(func() {
-							ui.Row(c).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, "图形渲染").Width(90).Padding(4, 0, 0, 0).FontSize(12).TextColor(pal.MutedFg).Shrink(0)
+						ui.Column(c).Grow(1).Gap(6).Children(func() {
+							ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 								for _, opt := range []struct {
 									pref  RenderModePref
+									key   string
 									label string
 								}{
-									{RenderModeGPU, "GPU 加速"},
-									{RenderModeSoftware, "软件渲染 (低内存)"},
+									{RenderModeSoftware, "render-software", "CPU 软渲染"},
+									{RenderModeGPU, "render-gpu", "GPU 硬件加速"},
 								} {
-									b := ui.Button(c.Key("render-"+string(opt.pref)), opt.label).FontSize(12).Padding(4, 10)
+									b := ui.Button(c.Key(opt.key), opt.label).FontSize(12).Padding(4, 10)
 									if s.RenderMode == opt.pref {
 										b.Background(pal.Primary).TextColor(pal.PrimaryFg)
 									}
@@ -1972,10 +2164,38 @@ func (s *Session) renderModals(c *ui.Context, pal Palette, metrics LayoutMetrics
 							switch {
 							case s.RenderModeEnvOverride:
 								ui.Text(c, "当前已由环境变量 MYGO_GPU 覆盖").FontSize(11).TextColor(pal.MutedFg)
-							case s.RenderMode != s.StartupRenderMode:
-								ui.Text(c, "切换后将在托盘重开窗口或重启应用后生效（完全释放显卡驱动需重启）").FontSize(11).TextColor(pal.MutedFg)
-							case s.RenderMode == RenderModeSoftware:
-								ui.Text(c, "已启用软件渲染，可显著降低空闲内存与显卡驱动占用").FontSize(11).TextColor(pal.MutedFg)
+							case s.RenderModeRestartNeeded():
+								ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+									ui.Text(c, "已保存，重启后生效").FontSize(11).TextColor(pal.AccentFg)
+									if s.onRelaunchApp != nil {
+										if ui.Button(c.Key("set-relaunch"), "立即重启").Height(24).Padding(0, 8).FontSize(11).Clicked() {
+											s.RelaunchApp()
+										}
+									}
+								})
+							}
+						})
+					})
+
+					ui.Row(c).Gap(8).AlignItems(ui.Start).Children(func() {
+						ui.Text(c, "关闭窗口").Width(90).Padding(4, 0, 0, 0).FontSize(12).TextColor(pal.MutedFg).Shrink(0)
+						ui.Row(c).Grow(1).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+							for _, opt := range []struct {
+								pref  CloseActionPref
+								label string
+							}{
+								{CloseActionAsk, "每次询问"},
+								{CloseActionMinimize, closeMinimizeLabel()},
+								{CloseActionTray, "隐藏到托盘"},
+								{CloseActionQuit, "直接退出"},
+							} {
+								b := ui.Button(c.Key("close-pref-"+string(opt.pref)), opt.label).FontSize(12).Padding(4, 10)
+								if s.CloseAction == opt.pref {
+									b.Background(pal.Primary).TextColor(pal.PrimaryFg)
+								}
+								if b.Clicked() {
+									s.SetCloseAction(opt.pref)
+								}
 							}
 						})
 					})
@@ -2036,20 +2256,40 @@ func (s *Session) renderModals(c *ui.Context, pal Palette, metrics LayoutMetrics
 	// 5. First-Close Window Behavior Prompt Modal
 	if s.Modal == ModalClosePrompt {
 		s.closeModalOpen = true
+		modalW := float32(460)
+		if w, _ := c.Size(); w > 0 && w-48 < modalW {
+			modalW = max(float32(300), w-48)
+		}
 		ui.Modal(c, &s.closeModalOpen, func() {
-			ui.Column(c).Width(420).Gap(12).Children(func() {
+			ui.Column(c).Width(modalW).Gap(12).Children(func() {
 				ui.Text(c, "关闭主窗口").FontSize(16).FontWeight(600).TextColor(pal.Foreground)
-				ui.Text(c, "最小化到系统托盘后，Tailfile 会在后台继续共享文件夹并完成正在进行的传输。").FontSize(13).TextColor(pal.MutedFg)
+				if runtime.GOOS == "windows" {
+					ui.Text(c, "最小化到任务栏后，Tailfile 会在后台继续共享文件并保留任务栏图标；隐藏到托盘则会收起到系统托盘区。").FontSize(13).TextColor(pal.MutedFg)
+				} else {
+					ui.Text(c, "最小化窗口或隐藏到系统托盘后，Tailfile 会在后台继续共享文件夹并完成正在进行的传输。").FontSize(13).TextColor(pal.MutedFg)
+				}
 				ui.Checkbox(c.Key("close-remember"), &s.CloseRemember, "记住我的选择，不再提醒")
-				ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+				ui.Row(c).FillWidth().Wrap().Gap(8).Justify(ui.End).Children(func() {
 					if ui.Button(c.Key("close-cancel"), "取消").Clicked() {
 						s.CancelClosePrompt()
 					}
 					if ui.Button(c.Key("close-quit"), "直接退出").Clicked() {
 						s.ChooseCloseAction(CloseActionQuit)
 					}
-					if ui.PrimaryButton(c.Key("close-tray"), "最小化到托盘").Clicked() {
-						s.ChooseCloseAction(CloseActionTray)
+					if runtime.GOOS == "windows" {
+						if ui.Button(c.Key("close-tray"), "隐藏到托盘").Clicked() {
+							s.ChooseCloseAction(CloseActionTray)
+						}
+						if ui.PrimaryButton(c.Key("close-minimize"), closeMinimizeLabel()).Clicked() {
+							s.ChooseCloseAction(CloseActionMinimize)
+						}
+					} else {
+						if ui.Button(c.Key("close-minimize"), closeMinimizeLabel()).Clicked() {
+							s.ChooseCloseAction(CloseActionMinimize)
+						}
+						if ui.PrimaryButton(c.Key("close-tray"), "隐藏到托盘").Clicked() {
+							s.ChooseCloseAction(CloseActionTray)
+						}
 					}
 				})
 			})
@@ -2078,6 +2318,161 @@ func (s *Session) renderModals(c *ui.Context, pal Palette, metrics LayoutMetrics
 			})
 		})
 	}
+}
+
+func (s *Session) renderPermissionsModal(c *ui.Context, pal Palette) {
+	pe := &s.PermEditor
+	s.permModalOpen = true
+	modalW := float32(440)
+	if w, _ := c.Size(); w > 0 && w-32 < modalW {
+		modalW = max(float32(280), w-32)
+	}
+	var nodeOS string
+	if n, ok := s.NodeByID(pe.Node); ok {
+		nodeOS = ResolveNodeOS(n.OS, n.ID, n.Name)
+	}
+	osBadge := OSLabel(nodeOS)
+	if osBadge == "" && pe.Platform == PermPlatformWindows {
+		osBadge = "Windows"
+	}
+
+	ui.Modal(c, &s.permModalOpen, func() {
+		ui.Column(c).Width(modalW).Gap(12).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Text(c, "修改权限").FontSize(16).FontWeight(600).TextColor(pal.Foreground)
+				ui.Text(c, pe.Name).FontSize(13).TextColor(pal.MutedFg).Grow(1).SingleLine().Ellipsis("…")
+				if osBadge != "" {
+					pillBadge(c, osBadge, pal.BadgeBg, pal.BadgeFg)
+				}
+			})
+
+			ui.Column(c).FillWidth().Padding(10).Radius(8).Background(pal.Muted).Gap(4).Children(func() {
+				ui.Text(c, pe.Path).FontSize(11).TextColor(pal.Foreground).MaxLines(2)
+			})
+
+			if pe.Platform == PermPlatformWindows {
+				attrLabel := "当前属性：可读写"
+				if pe.OrigReadOnly {
+					attrLabel = "当前属性：只读"
+				}
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+					pillBadge(c, attrLabel, pal.BadgeBg, pal.BadgeFg)
+				})
+				ui.Checkbox(c.Key("perm-win-readonly"), &pe.ReadOnly, "只读 (Read-only)")
+				ui.Text(c, "Windows 节点通过只读文件属性控制是否允许修改。").FontSize(11).TextColor(pal.MutedFg)
+			} else {
+				type bitItem struct {
+					key   string
+					label string
+					bit   uint32
+				}
+				rows := []struct {
+					title string
+					bits  [3]bitItem
+				}{
+					{"所有者 (u)", [3]bitItem{{"perm-u-r", "读 (r)", 0o400}, {"perm-u-w", "写 (w)", 0o200}, {"perm-u-x", "执行 (x)", 0o100}}},
+					{"用户组 (g)", [3]bitItem{{"perm-g-r", "读 (r)", 0o040}, {"perm-g-w", "写 (w)", 0o020}, {"perm-g-x", "执行 (x)", 0o010}}},
+					{"其他人 (o)", [3]bitItem{{"perm-o-r", "读 (r)", 0o004}, {"perm-o-w", "写 (w)", 0o002}, {"perm-o-x", "执行 (x)", 0o001}}},
+				}
+				ui.Column(c).FillWidth().Padding(10).Radius(8).Background(pal.Muted).Gap(8).Children(func() {
+					for _, r := range rows {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+							ui.Text(c, r.title).Width(78).FontSize(12).TextColor(pal.MutedFg).Shrink(0)
+							for _, b := range r.bits {
+								checked := pe.Mode&b.bit != 0
+								if ui.Checkbox(c.Key(b.key), &checked, b.label).Changed() {
+									pe.SetBit(b.bit, checked)
+								}
+							}
+						})
+					}
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, "特殊位").Width(78).FontSize(12).TextColor(pal.MutedFg).Shrink(0)
+						for _, sp := range []bitItem{
+							{"perm-suid", "SUID", 0o4000},
+							{"perm-sgid", "SGID", 0o2000},
+							{"perm-sticky", "Sticky", 0o1000},
+						} {
+							checked := pe.Mode&sp.bit != 0
+							if ui.Checkbox(c.Key(sp.key), &checked, sp.label).Changed() {
+								pe.SetBit(sp.bit, checked)
+							}
+						}
+					})
+				})
+
+				ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "常用预设").Width(78).FontSize(12).TextColor(pal.MutedFg).Shrink(0)
+					for _, pr := range PresetsFor(pe.IsDir) {
+						btn := ui.Button(c.Key("perm-preset-"+pr.Octal), pr.Label).Height(26).Padding(0, 8).FontSize(11)
+						if pe.Mode == pr.Mode {
+							btn.Background(pal.Primary).TextColor(pal.PrimaryFg)
+						}
+						if btn.Clicked() {
+							pe.SetMode(pr.Mode)
+						}
+					}
+				})
+
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, "数字权限").Width(78).FontSize(12).TextColor(pal.MutedFg).Shrink(0)
+						oct := ui.TextInput(c.Key("perm-octal-input"), &pe.OctalInput).
+							Label("数字权限").
+							Placeholder("如 644 或 0755").
+							Padding(0, 8).Height(30).FontSize(12).Grow(1)
+						if oct.Changed() {
+							pe.ApplyOctalText(pe.OctalInput)
+						}
+						if oct.Submitted() && pe.CanSubmit() {
+							s.CommitPermissions()
+						}
+					})
+					if pe.OctalErr != "" {
+						ui.Text(c, pe.OctalErr).FontSize(11).TextColor(pal.Destructive)
+					}
+				})
+
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, "符号权限").Width(78).FontSize(12).TextColor(pal.MutedFg).Shrink(0)
+						sym := ui.TextInput(c.Key("perm-symbolic-input"), &pe.SymbolicInput).
+							Label("符号权限").
+							Placeholder("rwxr-xr-x 或 u+x,go-w").
+							Padding(0, 8).Height(30).FontSize(12).Grow(1)
+						if sym.Changed() {
+							pe.ApplySymbolicText(pe.SymbolicInput)
+						}
+						if sym.Submitted() && pe.CanSubmit() {
+							s.CommitPermissions()
+						}
+					})
+					if pe.SymbolicErr != "" {
+						ui.Text(c, pe.SymbolicErr).FontSize(11).TextColor(pal.Destructive)
+					}
+				})
+
+				ui.Text(c, fmt.Sprintf("最终权限：%s (%s)", FormatOctalMode(pe.Mode), FormatSymbolicMode(pe.Mode))).FontSize(12).TextColor(pal.AccentFg)
+			}
+
+			if pe.Err != "" {
+				ui.Text(c, pe.Err).FontSize(12).TextColor(pal.Destructive)
+			}
+
+			ui.Row(c).FillWidth().Gap(8).Justify(ui.End).Children(func() {
+				if ui.Button(c.Key("perm-cancel"), "取消").Clicked() {
+					s.CancelPermissions()
+				}
+				applyLabel := "应用"
+				if pe.Saving {
+					applyLabel = "应用中…"
+				}
+				if ui.PrimaryButton(c.Key("perm-apply"), applyLabel).Disabled(!pe.CanSubmit()).Clicked() {
+					s.CommitPermissions()
+				}
+			})
+		})
+	})
 }
 
 func (s *Session) renderDocEditModal(c *ui.Context, pal Palette, loc *viewLocalState) {
@@ -2301,7 +2696,7 @@ func (s *Session) renderDocEditModal(c *ui.Context, pal Palette, loc *viewLocalS
 func settingField(c *ui.Context, key, label string, val *string, password bool, pal Palette) {
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, label).Width(90).FontSize(12).TextColor(pal.MutedFg).Shrink(0)
-		in := ui.TextInput(c.Key("set-"+key), val).Label(label).Grow(1).Height(30).FontSize(12)
+		in := ui.TextInput(c.Key("set-"+key), val).Label(label).Grow(1).Height(30).Padding(0, 8).FontSize(12)
 		if password {
 			in.Password()
 		}

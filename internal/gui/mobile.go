@@ -26,6 +26,9 @@ func (s *Session) viewMobile(c *ui.Context, pal Palette, metrics LayoutMetrics, 
 					if iconBtn(c, "mob-up", "上一级", PathArrowUp, pal.Foreground, pal.RowHover, !s.CanGoUp()).Clicked() {
 						s.GoUp()
 					}
+					if iconBtn(c, "mob-newfile", "新建文件", PathFilePlus, pal.Foreground, pal.RowHover, !canWrite).Clicked() {
+						s.BeginNewFile()
+					}
 					if iconBtn(c, "mob-mkdir", "新建文件夹", PathFolderPlus, pal.Foreground, pal.RowHover, !canWrite).Clicked() {
 						s.BeginMkdir()
 					}
@@ -52,14 +55,31 @@ func (s *Session) viewMobile(c *ui.Context, pal Palette, metrics LayoutMetrics, 
 					})
 				})
 			})
-			ui.Row(c).FillWidth().Height(34).Padding(0, 10).Gap(6).AlignItems(ui.Center).Background(pal.Card).BorderWidth(1).BorderColor(pal.Input).Radius(8).Children(func() {
+			var filterFocused bool
+			filterBox := ui.Row(c).FillWidth().Height(34).Padding(0, 10).Gap(6).AlignItems(ui.Center).Background(pal.Card).BorderWidth(1).BorderColor(pal.Input).Radius(8)
+			filterBox.Children(func() {
 				StrokeIcon(c, PathSearch, 14, pal.MutedFg)
-				ui.TextInput(c.Key("mob-filter"), &s.Filter).Placeholder("筛选当前目录…").Label("筛选当前目录").Grow(1).BorderWidth(0).Background(ui.Transparent).Height(28).FontSize(13)
+				fin := ui.TextInputBase(c.Key("mob-filter"), &s.Filter).
+					Placeholder("筛选当前目录…").
+					Label("筛选当前目录").
+					Grow(1).
+					FillHeight().
+					Padding(0).
+					FontSize(13)
+				filterFocused = fin.Focused()
 			})
+			if filterFocused {
+				filterBox.BorderColor(pal.Ring)
+			}
 		})
 
-		if s.Editor.Kind == EditorMkdir || s.Editor.Kind == EditorGoto {
+		if s.Editor.Kind == EditorGoto {
 			s.renderInlineEditor(c, pal, loc)
+		}
+		if s.isInPlaceEditor() && s.Editor.Err != "" {
+			ui.Row(c).FillWidth().Padding(6, 12).Background(pal.Muted).BorderWidth(0, 0, 1, 0).BorderColor(pal.Border).Children(func() {
+				ui.Text(c, s.Editor.Err).FontSize(12).TextColor(pal.Destructive).Grow(1)
+			})
 		}
 
 		// File list (touch-friendly rows)

@@ -32,6 +32,14 @@ func TestDesktopWindowHostLifecycleAndReclaim(t *testing.T) {
 	}
 	sess.CancelClosePrompt()
 
+	// 1b. CloseActionMinimize prevents close without quitting or triggering reclaim.
+	sess.CloseAction = CloseActionMinimize
+	prevented = false
+	host.handleWindowClose(nil, func() { prevented = true })
+	if !prevented || host.wantQuitAfterClose || reclaims.Load() != 0 {
+		t.Fatalf("CloseActionMinimize unexpected state: prevented=%v wantQuit=%v reclaims=%d", prevented, host.wantQuitAfterClose, reclaims.Load())
+	}
+
 	// 2. CloseActionTray allows window destruction without quitting and triggers delayed reclaim.
 	sess.CloseAction = CloseActionTray
 	prevented = false

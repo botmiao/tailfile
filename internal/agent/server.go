@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ type Resolver interface {
 type Server struct {
 	name    string
 	mode    string
+	osName  string
 	roots   Roots
 	uploads *Uploads
 	jobs    *Jobs
@@ -73,6 +75,7 @@ func newServer(name, mode, owner string, roots Roots, chunk int) *Server {
 	s := &Server{
 		name:     name,
 		mode:     mode,
+		osName:   runtime.GOOS,
 		roots:    roots,
 		uploads:  NewUploads(chunk),
 		owner:    owner,

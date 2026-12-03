@@ -169,7 +169,7 @@ func TestVerifyINV2PreviewTextAndImage(t *testing.T) {
 func TestVerifyINV3WriteOpsTransferAndReadOnlyGate(t *testing.T) {
 	sess, tt := newDemoTester(t, 1220, 780)
 
-	// Create folder on writable alpha
+	// Create folder in-place on writable alpha (no top banner "创建" button)
 	if err := tt.Click("新建文件夹"); err != nil {
 		t.Fatal(err)
 	}
@@ -177,12 +177,11 @@ func TestVerifyINV3WriteOpsTransferAndReadOnlyGate(t *testing.T) {
 	if sess.Editor.Kind != EditorMkdir {
 		t.Fatalf("expected EditorMkdir, got %d", sess.Editor.Kind)
 	}
-	tt.Key(ui.Cmd, ui.KeyA)
-	tt.Type("mydir")
-	tt.Frame()
-	if err := tt.Click("创建"); err != nil {
-		t.Fatal(err)
+	if tt.HasText("创建") {
+		t.Fatalf("unexpected top banner 创建 button during in-place mkdir: %v", tt.Texts())
 	}
+	tt.Type("mydir")
+	tt.Key(0, ui.KeyEnter)
 	settleSession(t, sess, tt)
 	if !tt.HasText("mydir") {
 		t.Fatalf("created folder missing from alpha listing: %v", tt.Texts())
@@ -408,15 +407,45 @@ func TestVerifyINV6WindowHiddenPausesPolling(t *testing.T) {
 
 func TestVerifySettingsHidesAuthKeyOutsideTsnet(t *testing.T) {
 	sess, tt := newDemoTester(t, 1220, 780)
+	relaunched := 0
+	sess.onRelaunchApp = func() { relaunched++ }
 	if err := tt.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
 	settleSession(t, sess, tt)
 
-	for _, want := range []string{"主题外观", "布局密度", "自动", "紧凑", "标准", "宽松", "当前采用标准", "关闭窗口", "每次询问", "最小化到托盘", "直接退出", "渲染模式", "GPU 加速", "软件渲染 (低内存)", "目录树", "自动展开左侧目录树到当前文件夹", "单根设备展开时直接显示子目录", "缓存目录", "打开缓存目录", "关闭", "保存"} {
+	for _, want := range []string{"主题外观", "布局密度", "自动", "紧凑", "标准", "宽松", "当前采用标准", "图形渲染", "CPU 软渲染", "GPU 硬件加速", "关闭窗口", "每次询问", closeMinimizeLabel(), "隐藏到托盘", "直接退出", "目录树", "自动展开左侧目录树到当前文件夹", "单根设备展开时直接显示子目录", "缓存目录", "打开缓存目录", "关闭", "保存"} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing settings item %q in %v", want, tt.Texts())
 		}
+	}
+	for _, forbidden := range []string{"当前运行：CPU", "当前运行：GPU"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("unexpected redundant render label %q in %v", forbidden, tt.Texts())
+		}
+	}
+	if sess.RenderMode != RenderModeSoftware || sess.RenderModeRestartNeeded() {
+		t.Fatalf("unexpected default RenderMode state: mode=%q restart=%v", sess.RenderMode, sess.RenderModeRestartNeeded())
+	}
+	if err := tt.Click("GPU 硬件加速"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sess.RenderMode != RenderModeGPU || !sess.RenderModeRestartNeeded() || !tt.HasText("已保存，重启后生效") || !tt.HasText("立即重启") {
+		t.Fatalf("enabling GPU RenderMode did not show restart banner: mode=%q restart=%v texts=%v", sess.RenderMode, sess.RenderModeRestartNeeded(), tt.Texts())
+	}
+	if err := tt.Click("立即重启"); err != nil {
+		t.Fatal(err)
+	}
+	if relaunched != 1 {
+		t.Fatalf("clicking 立即重启 invoked relaunch %d times, want 1", relaunched)
+	}
+	if err := tt.Click("CPU 软渲染"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sess.RenderMode != RenderModeSoftware || sess.RenderModeRestartNeeded() || tt.HasText("已保存，重启后生效") {
+		t.Fatalf("reverting RenderMode to software kept restart banner: mode=%q restart=%v texts=%v", sess.RenderMode, sess.RenderModeRestartNeeded(), tt.Texts())
 	}
 	if sess.SyncSidebarTree || !sess.AutoEnterSingleRoot {
 		t.Fatalf("unexpected default tree settings: sync=%v autoSingle=%v", sess.SyncSidebarTree, sess.AutoEnterSingleRoot)
@@ -449,7 +478,14 @@ func TestVerifySettingsHidesAuthKeyOutsideTsnet(t *testing.T) {
 	}
 
 	// Close-window preference buttons apply immediately.
-	if err := tt.Click("最小化到托盘"); err != nil {
+	if err := tt.Click(closeMinimizeLabel()); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sess.CloseAction != CloseActionMinimize {
+		t.Fatalf("clicking Minimize in Settings did not apply immediately: close=%q", sess.CloseAction)
+	}
+	if err := tt.Click("隐藏到托盘"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
@@ -462,22 +498,6 @@ func TestVerifySettingsHidesAuthKeyOutsideTsnet(t *testing.T) {
 	tt.Frame()
 	if sess.CloseAction != CloseActionAsk {
 		t.Fatalf("clicking Ask in Settings did not apply immediately: close=%q", sess.CloseAction)
-	}
-
-	// Render mode buttons in Settings apply immediately and show restart/reopen guidance when changed.
-	if err := tt.Click("软件渲染 (低内存)"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if sess.RenderMode != RenderModeSoftware || !tt.HasText("切换后将在托盘重开窗口或重启应用后生效（完全释放显卡驱动需重启）") {
-		t.Fatalf("clicking software render in Settings failed: mode=%q texts=%v", sess.RenderMode, tt.Texts())
-	}
-	if err := tt.Click("GPU 加速"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if sess.RenderMode != RenderModeGPU || tt.HasText("切换后将在托盘重开窗口或重启应用后生效（完全释放显卡驱动需重启）") {
-		t.Fatalf("clicking GPU render in Settings failed: mode=%q texts=%v", sess.RenderMode, tt.Texts())
 	}
 
 	// Density buttons in Settings apply immediately without pressing Save.
@@ -560,17 +580,27 @@ func TestVerifyCollapsedLogoAndClosePrompt(t *testing.T) {
 		t.Fatal("expected sidebar expanded")
 	}
 
-	// Open close prompt, verify checkbox default + click "最小化到托盘".
-	hid := false
+	// Open close prompt, verify checkbox default + Minimize and Hide-to-Tray options.
+	hid, minWin := false, false
 	sess.onHideWindow = func() { hid = true }
+	sess.onMinimizeWindow = func() { minWin = true }
 	sess.OpenClosePrompt()
 	tt.Frame()
-	for _, want := range []string{"关闭主窗口", "记住我的选择，不再提醒", "取消", "直接退出", "最小化到托盘"} {
+	for _, want := range []string{"关闭主窗口", "记住我的选择，不再提醒", "取消", "直接退出", "隐藏到托盘", closeMinimizeLabel()} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing close prompt text %q in %v", want, tt.Texts())
 		}
 	}
-	if err := tt.Click("最小化到托盘"); err != nil {
+	if err := tt.Click(closeMinimizeLabel()); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !minWin || sess.CloseAction != CloseActionMinimize || sess.Modal != ModalNone {
+		t.Fatalf("close prompt Minimize action failed: minWin=%v closeAction=%q modal=%d", minWin, sess.CloseAction, sess.Modal)
+	}
+	sess.OpenClosePrompt()
+	tt.Frame()
+	if err := tt.Click("隐藏到托盘"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
@@ -1208,5 +1238,563 @@ func TestVerifyLayoutDensitySwitchingAndAuto(t *testing.T) {
 		math.Abs(float64(helloN.H-MetricsFor(DensityCompact).ListRowH)) > 0.5 {
 		t.Fatalf("900x700 auto resolved row heights = (tree %.1f, list %.1f), want compact (%.1f, %.1f)",
 			alphaN.H, helloN.H, MetricsFor(DensityCompact).TreeRowTotalH(), MetricsFor(DensityCompact).ListRowH)
+	}
+}
+
+func TestVerifyEmptyAreaContextMenuListGridAndEmpty(t *testing.T) {
+	sess, tt := newDemoTester(t, 1220, 780)
+	hasItem := func(items []string, target string) bool {
+		for _, it := range items {
+			if it == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. List view empty area below hello.txt.
+	helloR, ok := tt.Find("hello.txt")
+	if !ok {
+		t.Fatal("missing hello.txt row")
+	}
+	tt.RightClickAt(helloR.X+120, helloR.Y+helloR.H+36)
+	tt.Frame()
+	menu := tt.Menu()
+	for _, want := range []string{"新建文件", "新建文件夹", "粘贴", "刷新", "前往路径"} {
+		if !hasItem(menu, want) {
+			t.Fatalf("list empty context menu missing %q in %v", want, menu)
+		}
+	}
+	if hasItem(menu, "粘贴到此目录") {
+		t.Fatalf("list empty context menu kept legacy label 粘贴到此目录: %v", menu)
+	}
+	if err := tt.ChooseMenuItem("新建文件夹"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sess.Editor.Kind != EditorMkdir {
+		t.Fatalf("expected EditorMkdir from list empty context menu, got %d", sess.Editor.Kind)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// Entry context menu on folder & file uses "粘贴" and omits "新建文件夹" / "新建文件".
+	for _, entryName := range []string{"notes", "hello.txt"} {
+		if err := tt.RightClick(entryName); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		entryMenu := tt.Menu()
+		if !hasItem(entryMenu, "粘贴") {
+			t.Fatalf("%s entry context menu missing 粘贴 in %v", entryName, entryMenu)
+		}
+		for _, unwanted := range []string{"粘贴到此目录", "新建文件夹", "新建文件"} {
+			if hasItem(entryMenu, unwanted) {
+				t.Fatalf("%s entry context menu should not have %q in %v", entryName, unwanted, entryMenu)
+			}
+		}
+		tt.CloseMenu()
+		tt.Frame()
+	}
+
+	// 2. Icon grid view empty area below first row of tiles.
+	if err := tt.Click("切换图标视图"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	notesGridR, ok := tt.Find("notes")
+	if !ok {
+		t.Fatal("missing notes grid tile")
+	}
+	tt.RightClickAt(notesGridR.X+10, notesGridR.Y+notesGridR.H+24)
+	tt.Frame()
+	gridMenu := tt.Menu()
+	for _, want := range []string{"新建文件", "新建文件夹", "粘贴", "刷新", "前往路径"} {
+		if !hasItem(gridMenu, want) {
+			t.Fatalf("grid empty context menu missing %q in %v", want, gridMenu)
+		}
+	}
+	tt.CloseMenu()
+	tt.Frame()
+	if err := tt.Click("切换列表视图"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+
+	// 3. Empty folder blank area context menu.
+	emptyDir := JoinRemote(CanonicalizeRemote(sess.Active().Path), "empty-ctx")
+	if err := sess.Client.Mkdir(t.Context(), "alpha", emptyDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Navigate(emptyDir); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	emptyLbl, ok := tt.Find("此文件夹为空")
+	if !ok {
+		t.Fatal("missing empty folder placeholder")
+	}
+	tt.RightClickAt(emptyLbl.X+emptyLbl.W/2, emptyLbl.Y+emptyLbl.H+24)
+	tt.Frame()
+	emptyMenu := tt.Menu()
+	for _, want := range []string{"新建文件", "新建文件夹", "粘贴", "刷新", "前往路径"} {
+		if !hasItem(emptyMenu, want) {
+			t.Fatalf("empty folder context menu missing %q in %v", want, emptyMenu)
+		}
+	}
+	tt.CloseMenu()
+
+	// 4. Read-only gamma disables write menu items while keeping Refresh/Goto enabled.
+	if err := tt.Click("gamma"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	readmeR, ok := tt.Find("readme.txt")
+	if !ok {
+		t.Fatal("missing readme.txt on gamma")
+	}
+	tt.RightClickAt(readmeR.X+120, readmeR.Y+readmeR.H+36)
+	tt.Frame()
+	roMenu := tt.Menu()
+	if !hasItem(roMenu, "刷新") || !hasItem(roMenu, "前往路径") {
+		t.Fatalf("gamma empty context menu missing Refresh/Goto: %v", roMenu)
+	}
+	if err := tt.ChooseMenuItem("新建文件"); err == nil {
+		t.Fatal("expected 新建文件 to be disabled on read-only gamma")
+	}
+	if err := tt.ChooseMenuItem("新建文件夹"); err == nil {
+		t.Fatal("expected 新建文件夹 to be disabled on read-only gamma")
+	}
+	tt.CloseMenu()
+}
+
+func TestVerifyInPlaceMkdirListGridAndEmpty(t *testing.T) {
+	sess, tt := newDemoTester(t, 1220, 780)
+
+	// 1. List view: invalid name keeps EditorMkdir with Err, valid Enter commits & selects folder.
+	if err := tt.Click("新建文件夹"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sess.Editor.Kind != EditorMkdir || tt.HasText("创建") {
+		t.Fatalf("expected in-place EditorMkdir without 创建 banner: kind=%d texts=%v", sess.Editor.Kind, tt.Texts())
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("bad/dir")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if sess.Editor.Kind != EditorMkdir || sess.Editor.Err == "" {
+		t.Fatalf("expected invalid mkdir name to keep draft open with Err: kind=%d err=%q", sess.Editor.Kind, sess.Editor.Err)
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("mkdir-list")
+	tt.Key(0, ui.KeyEnter)
+	settleSession(t, sess, tt)
+	if !tt.HasText("mkdir-list") {
+		t.Fatalf("created folder mkdir-list missing: %v", tt.Texts())
+	}
+	if sel := sess.SelectedEntries(); len(sel) != 1 || sel[0].Name != "mkdir-list" {
+		t.Fatalf("expected mkdir-list selected after creation, got %+v", sel)
+	}
+
+	// 2. Icon grid view: blur with non-empty text commits; blur with empty cancels cleanly.
+	if err := tt.Click("切换图标视图"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	notesGridR, ok := tt.Find("notes")
+	if !ok {
+		t.Fatal("missing notes grid tile")
+	}
+	if err := tt.Click("新建文件夹"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("mkdir-grid")
+	tt.Frame()
+	tt.ClickAt(notesGridR.X+10, notesGridR.Y+notesGridR.H+24)
+	settleSession(t, sess, tt)
+	if !tt.HasText("mkdir-grid") {
+		t.Fatalf("expected blur on non-empty grid mkdir draft to commit mkdir-grid: %v", tt.Texts())
+	}
+
+	if err := tt.Click("新建文件夹"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
+	tt.Frame()
+	tt.ClickAt(notesGridR.X+10, notesGridR.Y+notesGridR.H+24)
+	settleSession(t, sess, tt)
+	if sess.Editor.Kind != EditorNone {
+		t.Fatalf("expected empty grid mkdir draft blur to cancel cleanly, got kind=%d", sess.Editor.Kind)
+	}
+
+	// 3. Empty folder: draft row renders even with 0 entries and creates subfolder.
+	if err := tt.Click("切换列表视图"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	if err := sess.Navigate(JoinRemote(CanonicalizeRemote(sess.Active().Path), "mkdir-list")); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	if err := tt.Click("新建文件夹"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sess.Editor.Kind != EditorMkdir || !tt.HasText("新建文件夹") {
+		t.Fatalf("expected mkdir draft inside empty folder: kind=%d texts=%v", sess.Editor.Kind, tt.Texts())
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("nested-dir")
+	tt.Key(0, ui.KeyEnter)
+	settleSession(t, sess, tt)
+	if !tt.HasText("nested-dir") {
+		t.Fatalf("nested-dir missing inside empty folder: %v", tt.Texts())
+	}
+}
+
+func TestVerifyPermissionsModalPOSIXAndWindows(t *testing.T) {
+	sess, tt := newDemoTester(t, 1220, 780)
+
+	var alphaHello, betaInbox string
+	for _, n := range sess.Nodes {
+		if n.ID == "alpha" && len(n.ReadRoots) > 0 {
+			alphaHello = filepath.Join(n.ReadRoots[0], "hello.txt")
+		}
+		if n.ID == "beta" && len(n.ReadRoots) > 0 {
+			betaInbox = filepath.Join(n.ReadRoots[0], "inbox.txt")
+		}
+	}
+	t.Cleanup(func() {
+		if alphaHello != "" {
+			_ = os.Chmod(alphaHello, 0o666)
+		}
+		if betaInbox != "" {
+			_ = os.Chmod(betaInbox, 0o666)
+		}
+	})
+
+	clickField := func(label string) {
+		t.Helper()
+		info, ok := tt.AccessByRole(ui.RoleTextField, label)
+		if !ok {
+			t.Fatalf("missing RoleTextField %q in accessibility tree", label)
+		}
+		tt.ClickAt(info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2)
+		tt.Frame()
+	}
+
+	// 1. POSIX node alpha (macos): context menu -> numeric & symbolic sync -> apply 444 then restore 644.
+	if err := tt.Click("hello.txt"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	if err := tt.RightClick("hello.txt"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.ChooseMenuItem("修改权限…"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sess.Modal != ModalPermissions || !tt.HasText("数字权限") || !tt.HasText("符号权限") {
+		t.Fatalf("expected POSIX permissions modal, modal=%d texts=%v", sess.Modal, tt.Texts())
+	}
+
+	clickField("数字权限")
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("755")
+	tt.Frame()
+	if sess.PermEditor.Mode != 0o755 || sess.PermEditor.SymbolicInput != "rwxr-xr-x" {
+		t.Fatalf("octal 755 did not sync symbolic: mode=%04o sym=%q", sess.PermEditor.Mode, sess.PermEditor.SymbolicInput)
+	}
+
+	clickField("符号权限")
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("u=rw,go=r")
+	tt.Frame()
+	if sess.PermEditor.Mode != 0o644 || sess.PermEditor.OctalInput != "644" {
+		t.Fatalf("symbolic u=rw,go=r did not sync octal: mode=%04o oct=%q", sess.PermEditor.Mode, sess.PermEditor.OctalInput)
+	}
+
+	if err := tt.Click("444 只读"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("应用"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	if sess.Modal != ModalNone {
+		t.Fatalf("permissions modal did not close after apply: modal=%d err=%q", sess.Modal, sess.PermEditor.Err)
+	}
+	st, err := sess.Client.Stat(t.Context(), "alpha", sess.SelectedEntries()[0].Path)
+	if err != nil || !st.ReadOnly {
+		t.Fatalf("alpha stat after 444 chmod = %+v (err=%v), want ReadOnly=true", st, err)
+	}
+
+	// Re-open via Details button "修改权限" and restore writable 644.
+	if err := tt.Click("修改权限"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("644 默认文件"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("应用"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	st, err = sess.Client.Stat(t.Context(), "alpha", sess.SelectedEntries()[0].Path)
+	if err != nil || st.ReadOnly {
+		t.Fatalf("alpha stat after 644 restore = %+v (err=%v), want ReadOnly=false", st, err)
+	}
+
+	// 2. Windows node beta: shows Read-only checkbox, hides POSIX fields, toggles & clears cleanly.
+	if err := tt.Click("beta"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	if err := tt.Click("inbox.txt"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	if err := tt.Click("修改权限"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sess.Modal != ModalPermissions || sess.PermEditor.Platform != PermPlatformWindows || tt.HasText("数字权限") || !tt.HasText("只读 (Read-only)") {
+		t.Fatalf("expected Windows permissions modal without POSIX fields: plat=%d texts=%v", sess.PermEditor.Platform, tt.Texts())
+	}
+	if err := tt.Click("只读 (Read-only)"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("应用"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	stBeta, err := sess.Client.Stat(t.Context(), "beta", sess.SelectedEntries()[0].Path)
+	if err != nil || !stBeta.ReadOnly {
+		t.Fatalf("beta stat after read-only = %+v (err=%v), want ReadOnly=true", stBeta, err)
+	}
+
+	// Clear read-only on beta so demo cleanup deletes cleanly on Windows.
+	if err := tt.Click("修改权限"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("只读 (Read-only)"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("应用"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	stBeta, err = sess.Client.Stat(t.Context(), "beta", sess.SelectedEntries()[0].Path)
+	if err != nil || stBeta.ReadOnly {
+		t.Fatalf("beta stat after clearing read-only = %+v (err=%v), want ReadOnly=false", stBeta, err)
+	}
+
+	// 3. Read-only node gamma disables permissions button and blocks BeginPermissions().
+	if err := tt.Click("gamma"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	if err := tt.Click("readme.txt"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	if sess.BeginPermissions() {
+		t.Fatal("read-only node gamma allowed BeginPermissions()")
+	}
+	if acc, ok := tt.AccessByRole(ui.RoleButton, "修改权限"); !ok || !acc.Disabled {
+		t.Fatalf("expected Details 修改权限 button Disabled on gamma, got %+v ok=%v", acc, ok)
+	}
+}
+
+func TestVerifyPerNodeNavigationStateRestore(t *testing.T) {
+	sess, tt := newDemoTester(t, 1220, 780)
+
+	// Enter alpha/notes and select week.md.
+	if err := tt.Click("notes"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(40 * time.Millisecond)
+	if err := tt.Click("notes"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	if err := tt.Click("week.md"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	if BaseRemote(sess.Active().Path) != "notes" || len(sess.SelectedEntries()) != 1 || sess.SelectedEntries()[0].Name != "week.md" {
+		t.Fatalf("unexpected alpha/notes state before switch: path=%q sel=%+v", sess.Active().Path, sess.SelectedEntries())
+	}
+
+	// Switch to beta and confirm beta listing.
+	if err := tt.Click("beta"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	if sess.Active().Node != "beta" || !tt.HasText("inbox.txt") {
+		t.Fatalf("expected beta listing after switch, node=%q texts=%v", sess.Active().Node, tt.Texts())
+	}
+
+	// Switch back to alpha -> restores notes, week.md selection/preview, and Back history.
+	if err := tt.Click("alpha"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	if sess.Active().Node != "alpha" || BaseRemote(sess.Active().Path) != "notes" || !sess.CanGoBack() {
+		t.Fatalf("expected restored alpha/notes + Back, node=%q path=%q back=%v", sess.Active().Node, sess.Active().Path, sess.CanGoBack())
+	}
+	if sel := sess.SelectedEntries(); len(sel) != 1 || sel[0].Name != "week.md" {
+		t.Fatalf("expected week.md selection restored on alpha, got %+v", sel)
+	}
+	if prev := sess.Active().Preview; prev == nil || prev.Name != "week.md" {
+		t.Fatalf("expected week.md preview restored, got %+v", prev)
+	}
+
+	// Clicking alpha again returns to alpha root while preserving Back history.
+	if err := tt.Click("alpha"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	if BaseRemote(sess.Active().Path) != "alpha" || !tt.HasText("hello.txt") || !sess.CanGoBack() {
+		t.Fatalf("clicking active alpha did not navigate to root with Back: path=%q back=%v texts=%v", sess.Active().Path, sess.CanGoBack(), tt.Texts())
+	}
+}
+
+func TestVerifyInPlaceNewFileListGridAndEmpty(t *testing.T) {
+	sess, tt := newDemoTester(t, 1220, 780)
+
+	// 1. List view: invalid name keeps EditorNewFile with Err; stem preselection preserves .txt extension;
+	// duplicate name rejects without overwriting existing content.
+	if err := tt.Click("新建文件"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sess.Editor.Kind != EditorNewFile || tt.HasText("创建") {
+		t.Fatalf("expected in-place EditorNewFile without 创建 banner: kind=%d texts=%v", sess.Editor.Kind, tt.Texts())
+	}
+	tt.Type("draft")
+	tt.Key(0, ui.KeyEnter)
+	settleSession(t, sess, tt)
+	if !tt.HasText("draft.txt") {
+		t.Fatalf("created file draft.txt missing: %v", tt.Texts())
+	}
+	sel := sess.SelectedEntries()
+	if len(sel) != 1 || sel[0].Name != "draft.txt" || sel[0].IsDir {
+		t.Fatalf("expected draft.txt selected after creation, got %+v", sel)
+	}
+
+	// Invalid filename stays open with Err, then Escape cancels cleanly.
+	if err := tt.Click("新建文件"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("bad/file.txt")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if sess.Editor.Kind != EditorNewFile || sess.Editor.Err == "" {
+		t.Fatalf("expected invalid filename to keep EditorNewFile open with Err: kind=%d err=%q", sess.Editor.Kind, sess.Editor.Err)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// Duplicate filename must NOT overwrite existing file content.
+	draftDisk := filepath.FromSlash(sel[0].Path)
+	if err := os.WriteFile(draftDisk, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("新建文件"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("draft.txt")
+	tt.Key(0, ui.KeyEnter)
+	settleSession(t, sess, tt)
+	if !sess.StatusIsErr {
+		t.Fatalf("expected error status on duplicate new file, status=%q isErr=%v", sess.StatusMsg, sess.StatusIsErr)
+	}
+	if got, _ := os.ReadFile(draftDisk); string(got) != "keep" {
+		t.Fatalf("duplicate CreateOnly overwrote existing draft.txt: got %q", got)
+	}
+
+	// 2. Icon grid view: blur with non-empty text commits; blur with empty cancels cleanly.
+	if err := tt.Click("切换图标视图"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	notesGridR, ok := tt.Find("notes")
+	if !ok {
+		t.Fatal("missing notes grid tile")
+	}
+	if err := tt.Click("新建文件"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Type("gridnote")
+	tt.Frame()
+	tt.ClickAt(notesGridR.X+10, notesGridR.Y+notesGridR.H+24)
+	settleSession(t, sess, tt)
+	if !tt.HasText("gridnote.txt") {
+		t.Fatalf("expected blur on non-empty grid new-file draft to commit gridnote.txt: %v", tt.Texts())
+	}
+
+	if err := tt.Click("新建文件"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
+	tt.Frame()
+	tt.ClickAt(notesGridR.X+10, notesGridR.Y+notesGridR.H+24)
+	settleSession(t, sess, tt)
+	if sess.Editor.Kind != EditorNone {
+		t.Fatalf("expected empty grid new-file draft blur to cancel cleanly, got kind=%d", sess.Editor.Kind)
+	}
+
+	// 3. Empty folder: right-click blank area -> choose "新建文件" -> creates file inside empty folder.
+	if err := tt.Click("切换列表视图"); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	emptyDir := JoinRemote(CanonicalizeRemote(sess.Active().Path), "empty-file-dir")
+	if err := sess.Client.Mkdir(t.Context(), "alpha", emptyDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Navigate(emptyDir); err != nil {
+		t.Fatal(err)
+	}
+	settleSession(t, sess, tt)
+	emptyLbl, ok := tt.Find("此文件夹为空")
+	if !ok {
+		t.Fatal("missing empty folder placeholder")
+	}
+	tt.RightClickAt(emptyLbl.X+emptyLbl.W/2, emptyLbl.Y+emptyLbl.H+24)
+	tt.Frame()
+	if err := tt.ChooseMenuItem("新建文件"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sess.Editor.Kind != EditorNewFile {
+		t.Fatalf("expected EditorNewFile from empty folder context menu, got %d", sess.Editor.Kind)
+	}
+	tt.Type("empty-note")
+	tt.Key(0, ui.KeyEnter)
+	settleSession(t, sess, tt)
+	if !tt.HasText("empty-note.txt") {
+		t.Fatalf("empty-note.txt missing inside empty folder: %v", tt.Texts())
 	}
 }

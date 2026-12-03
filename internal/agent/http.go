@@ -27,6 +27,7 @@ func (s *Server) fileRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/fs/mkdir", s.handleMkdir)
 	mux.HandleFunc("POST /v1/fs/rename", s.handleRename)
 	mux.HandleFunc("POST /v1/fs/delete", s.handleDelete)
+	mux.HandleFunc("POST /v1/fs/chmod", s.handleChmod)
 	mux.HandleFunc("POST /v1/uploads", s.handleUploadStart)
 	mux.HandleFunc("PATCH /v1/uploads/{id}", s.handleUploadPatch)
 	mux.HandleFunc("GET /v1/uploads/{id}", s.handleUploadStatus)
@@ -311,6 +312,34 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleChmod(w http.ResponseWriter, r *http.Request) {
+	var req ChmodRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, statusErr(400, "bad json"))
+		return
+	}
+	if req.Node != "" && s.resolver != nil {
+		api, err := s.resolver.API(r.Context(), req.Node)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		ent, err := api.Chmod(r.Context(), req.Path, req.Mode, req.ReadOnly)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, ent)
+		return
+	}
+	ent, err := s.chmod(s.rootsFor(r.Context()), req)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ent)
 }
 
 func (s *Server) handleUploadStart(w http.ResponseWriter, r *http.Request) {

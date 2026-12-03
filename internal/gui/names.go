@@ -63,16 +63,25 @@ func RenameStemRuneLen(name string, isDir bool) int {
 
 // UniqueFolderName generates "新建文件夹", "新建文件夹 2", ... avoiding collisions.
 func UniqueFolderName(entries []agent.Entry) string {
+	return uniqueEntryName(entries, "新建文件夹", "")
+}
+
+// UniqueFileName generates "新建文件.txt", "新建文件 2.txt", ... avoiding collisions.
+func UniqueFileName(entries []agent.Entry) string {
+	return uniqueEntryName(entries, "新建文件", ".txt")
+}
+
+func uniqueEntryName(entries []agent.Entry, stem, ext string) string {
 	used := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		used[strings.ToLower(e.Name)] = true
 	}
-	base := "新建文件夹"
+	base := stem + ext
 	if !used[strings.ToLower(base)] {
 		return base
 	}
 	for i := 2; ; i++ {
-		cand := base + " " + itoa(i)
+		cand := stem + " " + itoa(i) + ext
 		if !used[strings.ToLower(cand)] {
 			return cand
 		}

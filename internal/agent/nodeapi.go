@@ -24,6 +24,7 @@ type NodeAPI interface {
 	Mkdir(ctx context.Context, path string) error
 	Rename(ctx context.Context, from, to string) error
 	Delete(ctx context.Context, path string) error
+	Chmod(ctx context.Context, path string, mode *uint32, readOnly *bool) (Entry, error)
 	// StartUpload begins or resumes a partial. overwrite must be false unless
 	// the user has already chosen to replace an existing file. A matching
 	// partial (same size and mtime) resumes without overwrite.
@@ -91,6 +92,13 @@ func (d directAPI) Delete(ctx context.Context, path string) error {
 		return err
 	}
 	return d.s.deletePath(d.s.rootsFor(ctx), path)
+}
+
+func (d directAPI) Chmod(ctx context.Context, path string, mode *uint32, readOnly *bool) (Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return Entry{}, err
+	}
+	return d.s.chmod(d.s.rootsFor(ctx), ChmodRequest{Path: path, Mode: mode, ReadOnly: readOnly})
 }
 
 func (d directAPI) StartUpload(ctx context.Context, path string, size int64, mtimeUnix int64, resumeID string, overwrite bool) (Upload, error) {
@@ -243,6 +251,12 @@ func (h *httpAPI) Rename(ctx context.Context, from, to string) error {
 
 func (h *httpAPI) Delete(ctx context.Context, path string) error {
 	return h.do(ctx, http.MethodPost, "/v1/fs/delete", map[string]string{"path": path}, nil, nil)
+}
+
+func (h *httpAPI) Chmod(ctx context.Context, path string, mode *uint32, readOnly *bool) (Entry, error) {
+	var out Entry
+	err := h.do(ctx, http.MethodPost, "/v1/fs/chmod", ChmodRequest{Path: path, Mode: mode, ReadOnly: readOnly}, nil, &out)
+	return out, err
 }
 
 func (h *httpAPI) StartUpload(ctx context.Context, path string, size int64, mtimeUnix int64, resumeID string, overwrite bool) (Upload, error) {

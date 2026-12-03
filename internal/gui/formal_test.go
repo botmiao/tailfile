@@ -125,20 +125,41 @@ func checkModelInvariants(t *testing.T, s *Session, nodes []agent.NodeInfo) {
 				}
 			}
 		}
+		for nid, ns := range tab.NodeStates {
+			if len(ns.History) > 0 {
+				if ns.HistIdx < 0 || ns.HistIdx >= len(ns.History) {
+					t.Fatalf("tab %d nodeState[%s] HistIdx=%d out of [0,%d)", i, nid, ns.HistIdx, len(ns.History))
+				}
+				if CanonicalizeRemote(ns.History[ns.HistIdx]) != CanonicalizeRemote(ns.Path) {
+					t.Fatalf("tab %d nodeState[%s] History[HistIdx]=%q != Path=%q", i, nid, ns.History[ns.HistIdx], ns.Path)
+				}
+			}
+			for selPath := range ns.Selected {
+				if !PathIsUnder(selPath, ns.Path) || CanonicalizeRemote(selPath) == CanonicalizeRemote(ns.Path) {
+					t.Fatalf("tab %d nodeState[%s] stale selection %q outside folder %q", i, nid, selPath, ns.Path)
+				}
+			}
+		}
 	}
 	if act := s.Active(); act.Node == "" {
 		if s.CanWriteActive() {
 			t.Fatal("blank tab reported CanWriteActive() == true")
 		}
+		if s.Modal == ModalPermissions {
+			t.Fatal("permissions modal opened on blank tab")
+		}
 	} else if n, ok := nodeMap[act.Node]; ok && n.ReadOnly {
 		if s.CanWriteActive() {
 			t.Fatal("read-only node reported CanWriteActive() == true")
 		}
-		if s.Editor.Kind == EditorMkdir || s.Editor.Kind == EditorRename {
+		if s.Editor.Kind == EditorMkdir || s.Editor.Kind == EditorNewFile || s.Editor.Kind == EditorRename {
 			t.Fatalf("write editor %d opened on read-only node", s.Editor.Kind)
 		}
 		if s.Modal == ModalDelete {
 			t.Fatal("delete modal opened on read-only node")
+		}
+		if s.Modal == ModalPermissions {
+			t.Fatal("permissions modal opened on read-only node")
 		}
 	}
 	if s.Modal == ModalDocEdit && s.DocEditor.Node != "" {
@@ -179,22 +200,29 @@ func TestFormalTabAndNavigationInvariants(t *testing.T) {
 			CloseAction:         src.CloseAction,
 			CloseRemember:       src.CloseRemember,
 			closeModalOpen:      src.closeModalOpen,
-			Theme:               src.Theme,
-			Density:             src.Density,
-			SyncSidebarTree:     src.SyncSidebarTree,
-			AutoEnterSingleRoot: src.AutoEnterSingleRoot,
-			initialNodeBound:    src.initialNodeBound,
-			Filter:              src.Filter,
-			Editor:              src.Editor,
-			DocEditor:           src.DocEditor,
-			Modal:               src.Modal,
-			docModalOpen:        src.docModalOpen,
-			DeleteTargets:       append([]agent.Entry(nil), src.DeleteTargets...),
-			SettingsDraft:       src.SettingsDraft,
-			ConflictApplyAll:    src.ConflictApplyAll,
-			ConflictHold:        map[string]time.Time{},
-			nowFn:               src.nowFn,
-			skipPersist:         true,
+			Theme:                 src.Theme,
+			Density:               src.Density,
+			RenderMode:            src.RenderMode,
+			StartupRenderMode:     src.StartupRenderMode,
+			RenderModeEnvOverride: src.RenderModeEnvOverride,
+			SyncSidebarTree:       src.SyncSidebarTree,
+			AutoEnterSingleRoot:   src.AutoEnterSingleRoot,
+			initialNodeBound:      src.initialNodeBound,
+			Filter:                src.Filter,
+			Editor:                src.Editor,
+			DocEditor:             src.DocEditor,
+			PermEditor:            src.PermEditor,
+			Modal:                 src.Modal,
+			docModalOpen:          src.docModalOpen,
+			permModalOpen:         src.permModalOpen,
+			DeleteTargets:         append([]agent.Entry(nil), src.DeleteTargets...),
+			SettingsDraft:         src.SettingsDraft,
+			ConflictApplyAll:      src.ConflictApplyAll,
+			ConflictHold:          map[string]time.Time{},
+			nowFn:                 src.nowFn,
+			skipPersist:           true,
+			pollVisible:           src.pollVisible,
+			pollNotifyCh:          make(chan struct{}, 1),
 		}
 		cp.initSidebarTree()
 		cp.noteNodesUpdated()
@@ -213,6 +241,13 @@ func TestFormalTabAndNavigationInvariants(t *testing.T) {
 				tc.Selected[k] = v
 			}
 			tc.CachedPaths = map[string]string{}
+			tc.NodeStates = make(map[string]NodeNavState, len(tab.NodeStates))
+			for nid, ns := range tab.NodeStates {
+				nsCp := ns
+				nsCp.History = append([]string(nil), ns.History...)
+				nsCp.Selected = cloneSelected(ns.Selected)
+				tc.NodeStates[nid] = nsCp
+			}
 			cp.Tabs[i] = &tc
 		}
 		return cp
@@ -335,6 +370,7 @@ func TestFormalFolderChangeClearsTransientState(t *testing.T) {
 	editors := []func(s *Session){
 		func(s *Session) { s.Filter = "abc" },
 		func(s *Session) { s.BeginMkdir() },
+		func(s *Session) { s.BeginNewFile() },
 		func(s *Session) {
 			if len(s.Active().Entries) > 0 {
 				s.SelectEntry(s.Active().Entries[0].Path, false, false)
@@ -346,6 +382,12 @@ func TestFormalFolderChangeClearsTransientState(t *testing.T) {
 			if len(s.Active().Entries) > 0 {
 				s.SelectEntry(s.Active().Entries[0].Path, false, false)
 				s.BeginDelete()
+			}
+		},
+		func(s *Session) {
+			if len(s.Active().Entries) > 0 {
+				s.SelectEntry(s.Active().Entries[0].Path, false, false)
+				s.BeginPermissions()
 			}
 		},
 	}
@@ -366,6 +408,9 @@ func TestFormalFolderChangeClearsTransientState(t *testing.T) {
 			if s.Modal == ModalDelete || len(s.DeleteTargets) != 0 {
 				t.Fatalf("%s + editor[%d]: ModalDelete not cleared", tr.name, ei)
 			}
+			if s.Modal == ModalPermissions || s.permModalOpen {
+				t.Fatalf("%s + editor[%d]: ModalPermissions not cleared", tr.name, ei)
+			}
 			checkModelInvariants(t, s, nodes)
 		}
 	}
@@ -384,7 +429,7 @@ func TestFormalModalAndWriteGating(t *testing.T) {
 	}
 	s.Clipboard = &ClipItem{Node: "alpha", Paths: []string{"/srv/alpha/hello.txt"}}
 
-	if s.BeginMkdir() || s.BeginRename() || s.BeginDelete() || s.Paste() {
+	if s.BeginMkdir() || s.BeginNewFile() || s.BeginRename() || s.BeginDelete() || s.BeginPermissions() || s.Paste() {
 		t.Fatal("read-only node allowed a write entry point")
 	}
 	checkModelInvariants(t, s, nodes)
@@ -481,8 +526,8 @@ func TestFormalSettingsDraftIsolation(t *testing.T) {
 	if s.Density != DensityPrefCompact {
 		t.Fatalf("SetDensity did not apply immediately: got %s", s.Density)
 	}
-	s.SetRenderMode(RenderModeSoftware)
-	if s.RenderMode != RenderModeSoftware || s.SettingsDirty() {
+	s.SetRenderMode(RenderModeGPU)
+	if s.RenderMode != RenderModeGPU || s.SettingsDirty() {
 		t.Fatalf("SetRenderMode unexpected state: mode=%s dirty=%v", s.RenderMode, s.SettingsDirty())
 	}
 
@@ -497,7 +542,7 @@ func TestFormalSettingsDraftIsolation(t *testing.T) {
 
 	// Cancel drops text draft while preserving immediate SetTheme / SetDensity / SetRenderMode choices.
 	s.CancelSettings()
-	if s.Theme != ThemePrefDark || s.Density != DensityPrefCompact || s.RenderMode != RenderModeSoftware || s.Settings.CacheDir != "/tmp/orig-cache" || s.Modal != ModalNone {
+	if s.Theme != ThemePrefDark || s.Density != DensityPrefCompact || s.RenderMode != RenderModeGPU || s.Settings.CacheDir != "/tmp/orig-cache" || s.Modal != ModalNone {
 		t.Fatalf("CancelSettings unexpected state: theme=%s density=%s render=%s cache=%s modal=%d", s.Theme, s.Density, s.RenderMode, s.Settings.CacheDir, s.Modal)
 	}
 
@@ -519,12 +564,16 @@ func TestDecideWindowClose(t *testing.T) {
 		{true, false, CloseActionAsk, ClosePromptUser},
 		{true, false, "", ClosePromptUser},
 		{true, false, "invalid", ClosePromptUser},
+		{true, false, CloseActionMinimize, CloseMinimizeWindow},
 		{true, false, CloseActionTray, CloseHideToTray},
 		{true, false, CloseActionQuit, CloseAllowQuit},
 		{true, true, CloseActionAsk, CloseAllowQuit},
+		{true, true, CloseActionMinimize, CloseAllowQuit},
 		{true, true, CloseActionTray, CloseAllowQuit},
-		{false, false, CloseActionAsk, CloseAllowQuit},
-		{false, false, CloseActionTray, CloseAllowQuit},
+		{false, false, CloseActionAsk, ClosePromptUser},
+		{false, false, CloseActionMinimize, CloseMinimizeWindow},
+		{false, false, CloseActionTray, CloseMinimizeWindow},
+		{false, false, CloseActionQuit, CloseAllowQuit},
 	} {
 		if got := DecideWindowClose(tc.tray, tc.quitting, tc.pref); got != tc.want {
 			t.Fatalf("DecideWindowClose(tray=%v, quitting=%v, pref=%q) = %v, want %v", tc.tray, tc.quitting, tc.pref, got, tc.want)
@@ -549,24 +598,32 @@ func TestPersistClampsWidthsAndCloseAction(t *testing.T) {
 	if p.CloseAction != CloseActionAsk {
 		t.Fatalf("CloseAction = %q, want %q", p.CloseAction, CloseActionAsk)
 	}
-	if p.RenderMode != RenderModeGPU {
-		t.Fatalf("RenderMode = %q, want %q", p.RenderMode, RenderModeGPU)
+	if p.RenderMode != RenderModeSoftware {
+		t.Fatalf("RenderMode = %q, want %q", p.RenderMode, RenderModeSoftware)
+	}
+	pMin := UiPersist{CloseAction: CloseActionMinimize}
+	pMin.sanitize()
+	if pMin.CloseAction != CloseActionMinimize {
+		t.Fatalf("CloseActionMinimize sanitized to %q, want %q", pMin.CloseAction, CloseActionMinimize)
 	}
 
 	pZero := UiPersist{}
 	pZero.sanitize()
-	if pZero.SidebarWidth != DefaultSidebarWidth || pZero.DetailsWidth != DefaultDetailsWidth || pZero.RenderMode != RenderModeGPU {
-		t.Fatalf("zero persist sanitized to %v / %v / %q, want %v / %v / %q", pZero.SidebarWidth, pZero.DetailsWidth, pZero.RenderMode, DefaultSidebarWidth, DefaultDetailsWidth, RenderModeGPU)
+	if pZero.SidebarWidth != DefaultSidebarWidth || pZero.DetailsWidth != DefaultDetailsWidth || pZero.RenderMode != RenderModeSoftware {
+		t.Fatalf("zero persist sanitized to %v / %v / %q, want %v / %v / %q", pZero.SidebarWidth, pZero.DetailsWidth, pZero.RenderMode, DefaultSidebarWidth, DefaultDetailsWidth, RenderModeSoftware)
 	}
 
 	stateDir := t.TempDir()
+	if def := LoadPersist(stateDir); def.RenderMode != RenderModeSoftware {
+		t.Fatalf("default LoadPersist RenderMode = %q, want %q", def.RenderMode, RenderModeSoftware)
+	}
 	wantPersist := defaultPersist()
-	wantPersist.RenderMode = RenderModeSoftware
+	wantPersist.RenderMode = RenderModeGPU
 	if err := SavePersist(stateDir, wantPersist); err != nil {
 		t.Fatal(err)
 	}
-	if loaded := LoadPersist(stateDir); loaded.RenderMode != RenderModeSoftware {
-		t.Fatalf("LoadPersist RenderMode = %q, want %q", loaded.RenderMode, RenderModeSoftware)
+	if loaded := LoadPersist(stateDir); loaded.RenderMode != RenderModeGPU {
+		t.Fatalf("LoadPersist RenderMode = %q, want %q", loaded.RenderMode, RenderModeGPU)
 	}
 
 	nodes, wr, _ := fixtureNodes()
@@ -577,8 +634,9 @@ func TestPersistClampsWidthsAndCloseAction(t *testing.T) {
 		t.Fatalf("clamped session widths = %v / %v", s.SidebarWidth, s.DetailsWidth)
 	}
 
-	hid, quit := false, false
+	hid, minWin, quit := false, false, false
 	s.onHideWindow = func() { hid = true }
+	s.onMinimizeWindow = func() { minWin = true }
 	s.onQuitApp = func() { quit = true }
 
 	s.OpenClosePrompt()
@@ -589,6 +647,11 @@ func TestPersistClampsWidthsAndCloseAction(t *testing.T) {
 	s.ChooseCloseAction(CloseActionQuit)
 	if !quit || s.CloseAction != CloseActionAsk || s.Modal != ModalNone {
 		t.Fatalf("ChooseCloseAction(quit, remember=false): quit=%v pref=%q modal=%d", quit, s.CloseAction, s.Modal)
+	}
+	s.OpenClosePrompt()
+	s.ChooseCloseAction(CloseActionMinimize)
+	if !minWin || s.CloseAction != CloseActionMinimize || s.Modal != ModalNone {
+		t.Fatalf("ChooseCloseAction(minimize, remember=true): minWin=%v pref=%q modal=%d", minWin, s.CloseAction, s.Modal)
 	}
 	s.OpenClosePrompt()
 	s.ChooseCloseAction(CloseActionTray)
@@ -614,6 +677,15 @@ func TestApplyRenderModeEnv(t *testing.T) {
 	applyRenderModeEnv(RenderModeSoftware, true)
 	if v, ok := os.LookupEnv("MYGO_GPU"); !ok || v != "1" {
 		t.Fatalf("externalOverride=true modified MYGO_GPU to (%q,%v)", v, ok)
+	}
+
+	applyRelaunchRenderModeEnv(RenderModeSoftware)
+	if v := os.Getenv("MYGO_GPU"); v != "0" {
+		t.Fatalf("applyRelaunchRenderModeEnv(software) -> MYGO_GPU=%q, want 0", v)
+	}
+	applyRelaunchRenderModeEnv(RenderModeGPU)
+	if v, ok := os.LookupEnv("MYGO_GPU"); ok {
+		t.Fatalf("applyRelaunchRenderModeEnv(gpu) did not unset MYGO_GPU: got %q", v)
 	}
 }
 
@@ -705,5 +777,129 @@ func TestFormalDocEditorInvariants(t *testing.T) {
 	s.CloseDocEditorForce()
 	if s.Modal != ModalNone || s.DocEditor.Buffer != nil {
 		t.Fatalf("expected clean close after CloseDocEditorForce")
+	}
+}
+
+func TestFormalPerNodeStatePreservation(t *testing.T) {
+	nodes, writeRoots, tree := fixtureNodes()
+	s := NewModelSession(nodes, writeRoots)
+	hydrateModelListing(s, tree)
+
+	// Navigate alpha -> /srv/alpha/notes -> /srv/alpha/notes/sub and select deep.txt.
+	if err := s.Navigate("/srv/alpha/notes"); err != nil {
+		t.Fatal(err)
+	}
+	hydrateModelListing(s, tree)
+	if err := s.Navigate("/srv/alpha/notes/sub"); err != nil {
+		t.Fatal(err)
+	}
+	hydrateModelListing(s, tree)
+	s.SelectEntry("/srv/alpha/notes/sub/deep.txt", false, false)
+
+	// Switch to gamma and navigate to /srv/gamma/docs.
+	s.SelectNode("gamma")
+	hydrateModelListing(s, tree)
+	if s.Active().Node != "gamma" || s.Active().Path != "/srv/gamma" {
+		t.Fatalf("unexpected gamma switch: node=%q path=%q", s.Active().Node, s.Active().Path)
+	}
+	if err := s.Navigate("/srv/gamma/docs"); err != nil {
+		t.Fatal(err)
+	}
+	hydrateModelListing(s, tree)
+
+	// Switch back to alpha: path, Back/Forward history, and selection restore intact.
+	s.SelectNode("alpha")
+	hydrateModelListing(s, tree)
+	tab := s.Active()
+	if tab.Node != "alpha" || tab.Path != "/srv/alpha/notes/sub" {
+		t.Fatalf("SelectNode(alpha) did not restore path: node=%q path=%q", tab.Node, tab.Path)
+	}
+	if !s.CanGoBack() || len(tab.History) != 3 || tab.HistIdx != 2 {
+		t.Fatalf("SelectNode(alpha) did not restore history: idx=%d hist=%v", tab.HistIdx, tab.History)
+	}
+	if !tab.Selected["/srv/alpha/notes/sub/deep.txt"] {
+		t.Fatalf("SelectNode(alpha) did not restore selection: %+v", tab.Selected)
+	}
+	checkModelInvariants(t, s, nodes)
+
+	// Clicking already-active alpha returns to root while preserving Back history.
+	s.SelectNode("alpha")
+	hydrateModelListing(s, tree)
+	if s.Active().Path != "/srv/alpha" || !s.CanGoBack() {
+		t.Fatalf("clicking active alpha did not go to root with Back: path=%q back=%v", s.Active().Path, s.CanGoBack())
+	}
+	s.GoBack()
+	hydrateModelListing(s, tree)
+	if s.Active().Path != "/srv/alpha/notes/sub" {
+		t.Fatalf("GoBack after active-node root reset = %q, want /srv/alpha/notes/sub", s.Active().Path)
+	}
+
+	// Switch back to gamma: gamma's saved path & history restore too.
+	s.SelectNode("gamma")
+	hydrateModelListing(s, tree)
+	if s.Active().Path != "/srv/gamma/docs" || !s.CanGoBack() {
+		t.Fatalf("SelectNode(gamma) did not restore docs path: path=%q hist=%v", s.Active().Path, s.Active().History)
+	}
+
+	// SelectNodePath snapshots outgoing node (gamma at /srv/gamma/docs) before switching.
+	if err := s.SelectNodePath("alpha", "/srv/alpha/notes"); err != nil {
+		t.Fatal(err)
+	}
+	hydrateModelListing(s, tree)
+	if ns, ok := s.Active().NodeStates["gamma"]; !ok || ns.Path != "/srv/gamma/docs" {
+		t.Fatalf("SelectNodePath did not snapshot outgoing gamma state: %+v", s.Active().NodeStates)
+	}
+
+	// Shrinking alpha ReadRoots drops stale subpath cleanly on next switch.
+	s.SelectNode("gamma")
+	hydrateModelListing(s, tree)
+	shrunkNodes := []agent.NodeInfo{
+		{
+			ID:        "alpha",
+			Name:      "alpha",
+			OS:        "macos",
+			Online:    true,
+			AgentOK:   true,
+			Self:      true,
+			ReadRoots: []string{"/srv/alpha-new"},
+		},
+		s.Nodes[1],
+	}
+	s.Nodes = shrunkNodes
+	s.WriteRoots["alpha"] = []string{"/srv/alpha-new"}
+	s.SelectNode("alpha")
+	if s.Active().Path != "/srv/alpha-new" || len(s.Active().History) != 1 || len(s.Active().Selected) != 0 {
+		t.Fatalf("shrunk ReadRoots failed to clamp saved state: path=%q hist=%v sel=%+v", s.Active().Path, s.Active().History, s.Active().Selected)
+	}
+	checkModelInvariants(t, s, shrunkNodes)
+
+	// Persist round-trip: SavedTab.NodePaths survives SavePersist/LoadPersist/NewSession.
+	stateDir := t.TempDir()
+	origPersist := UiPersist{
+		Tabs: []SavedTab{{
+			Node: "alpha",
+			Path: "/srv/alpha/notes",
+			NodePaths: map[string]string{
+				"alpha": "/srv/alpha/notes",
+				"gamma": "/srv/gamma/docs",
+			},
+		}},
+		ActiveTab: 0,
+	}
+	if err := SavePersist(stateDir, origPersist); err != nil {
+		t.Fatal(err)
+	}
+	loaded := LoadPersist(stateDir)
+	if len(loaded.Tabs) != 1 || loaded.Tabs[0].NodePaths["gamma"] != "/srv/gamma/docs" {
+		t.Fatalf("LoadPersist lost NodePaths: %+v", loaded.Tabs)
+	}
+	restoredSess := NewSession(&agent.Conn{Mode: agent.ConnOffline, StateDir: stateDir}, GUIOptions{})
+	defer restoredSess.Close()
+	restoredSess.Nodes = nodes
+	restoredSess.WriteRoots = writeRoots
+	restoredSess.Offline = false
+	restoredSess.SelectNode("gamma")
+	if restoredSess.Active().Path != "/srv/gamma/docs" {
+		t.Fatalf("restored Session did not recall persisted gamma path: got %q", restoredSess.Active().Path)
 	}
 }

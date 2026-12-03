@@ -25,6 +25,7 @@ type EditorKind uint8
 const (
 	EditorNone EditorKind = iota
 	EditorMkdir
+	EditorNewFile
 	EditorRename
 	EditorGoto
 )
@@ -49,6 +50,7 @@ const (
 	ModalDaemon
 	ModalClosePrompt
 	ModalDocEdit
+	ModalPermissions
 )
 
 // CloseOutcome describes how a desktop window close request is handled.
@@ -57,17 +59,23 @@ type CloseOutcome uint8
 const (
 	CloseAllowQuit CloseOutcome = iota
 	CloseHideToTray
+	CloseMinimizeWindow
 	ClosePromptUser
 )
 
 // DecideWindowClose resolves window close behavior from tray/quit state and user preference.
 func DecideWindowClose(trayActive, quitting bool, pref CloseActionPref) CloseOutcome {
-	if !trayActive || quitting {
+	if quitting {
 		return CloseAllowQuit
 	}
 	switch sanitizeCloseAction(pref) {
+	case CloseActionMinimize:
+		return CloseMinimizeWindow
 	case CloseActionTray:
-		return CloseHideToTray
+		if trayActive {
+			return CloseHideToTray
+		}
+		return CloseMinimizeWindow
 	case CloseActionQuit:
 		return CloseAllowQuit
 	default:
@@ -114,6 +122,15 @@ type ConflictPrompt struct {
 	File     agent.FileConflict
 }
 
+// NodeNavState snapshots per-device navigation, history, and selection inside a tab.
+type NodeNavState struct {
+	Path         string
+	History      []string
+	HistIdx      int
+	Selected     map[string]bool
+	SelectAnchor string
+}
+
 // Tab owns all per-tab navigation and folder listing state.
 // Single source of truth: Session never duplicates Tab fields at the top level.
 type Tab struct {
@@ -131,6 +148,7 @@ type Tab struct {
 	ListGen      uint64
 	PreviewGen   uint64
 	CachedPaths  map[string]string
+	NodeStates   map[string]NodeNavState
 }
 
 // GUIOptions configures a live or test Session.
@@ -185,6 +203,7 @@ type Session struct {
 	Clipboard        *ClipItem
 	Editor           EditorState
 	DocEditor        DocEditorState
+	PermEditor       PermEditorState
 	Modal            ModalKind
 	DeleteTargets    []agent.Entry
 	SettingsDraft    SettingsDraft
@@ -202,6 +221,7 @@ type Session struct {
 	daemonModalOpen    bool
 	closeModalOpen     bool
 	docModalOpen       bool
+	permModalOpen      bool
 	ctxMenuOpen        bool
 	mobileDrawerOpen   bool
 	mobileDetailsOpen  bool
@@ -224,7 +244,9 @@ type Session struct {
 	onThemeChange      func(ThemePref)
 	onRenderModeChange func(RenderModePref)
 	onHideWindow       func()
+	onMinimizeWindow   func()
 	onQuitApp          func()
+	onRelaunchApp      func()
 	pendingOps         atomic.Int64
 	nowFn              func() time.Time
 	pollCount          atomic.Int64
@@ -311,6 +333,7 @@ func NewSession(conn *agent.Conn, opts GUIOptions) *Session {
 			continue
 		}
 		tab := s.newTabRecord(node, path)
+		hydrateTabNodePaths(tab, st.NodePaths)
 		s.Tabs = append(s.Tabs, tab)
 	}
 	if len(s.Tabs) > 0 {
@@ -347,8 +370,8 @@ func NewModelSession(nodes []agent.NodeInfo, writeRoots map[string][]string) *Se
 		SidebarWidth:        DefaultSidebarWidth,
 		DetailsWidth:        DefaultDetailsWidth,
 		CloseAction:         CloseActionAsk,
-		RenderMode:          RenderModeGPU,
-		StartupRenderMode:   RenderModeGPU,
+		RenderMode:          RenderModeSoftware,
+		StartupRenderMode:   RenderModeSoftware,
 		Theme:               ThemePrefSystem,
 		Density:             DensityPrefAuto,
 		SyncSidebarTree:     false,
@@ -454,11 +477,158 @@ func (s *Session) newTabRecord(node, path string) *Tab {
 		Path:        path,
 		Selected:    map[string]bool{},
 		CachedPaths: map[string]string{},
+		NodeStates:  map[string]NodeNavState{},
 	}
 	if path != "" {
 		t.History = []string{path}
 	}
 	return t
+}
+
+func cloneSelected(src map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(src))
+	for k, v := range src {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func snapshotTabNodeState(tab *Tab) {
+	if tab == nil || tab.Node == "" || tab.Path == "" {
+		return
+	}
+	if tab.NodeStates == nil {
+		tab.NodeStates = map[string]NodeNavState{}
+	}
+	canonPath := CanonicalizeRemote(tab.Path)
+	if canonPath == "" {
+		return
+	}
+	hist := append([]string(nil), tab.History...)
+	histIdx := tab.HistIdx
+	if len(hist) == 0 || histIdx < 0 || histIdx >= len(hist) {
+		hist = []string{canonPath}
+		histIdx = 0
+	}
+	tab.NodeStates[tab.Node] = NodeNavState{
+		Path:         canonPath,
+		History:      hist,
+		HistIdx:      histIdx,
+		Selected:     cloneSelected(tab.Selected),
+		SelectAnchor: tab.SelectAnchor,
+	}
+}
+
+func savedTabFromTab(t *Tab) SavedTab {
+	st := SavedTab{
+		Node: t.Node,
+		Path: t.Path,
+	}
+	if len(t.NodeStates) > 0 || (t.Node != "" && t.Path != "") {
+		np := make(map[string]string, len(t.NodeStates)+1)
+		for nid, ns := range t.NodeStates {
+			if nid == "" {
+				continue
+			}
+			if cp := CanonicalizeRemote(ns.Path); cp != "" {
+				np[nid] = cp
+			}
+		}
+		if t.Node != "" {
+			if cp := CanonicalizeRemote(t.Path); cp != "" {
+				np[t.Node] = cp
+			}
+		}
+		if len(np) > 0 {
+			st.NodePaths = np
+		}
+	}
+	return st
+}
+
+func hydrateTabNodePaths(tab *Tab, nodePaths map[string]string) {
+	if tab == nil || len(nodePaths) == 0 {
+		return
+	}
+	if tab.NodeStates == nil {
+		tab.NodeStates = map[string]NodeNavState{}
+	}
+	for nid, rawPath := range nodePaths {
+		nid = strings.TrimSpace(nid)
+		cp := CanonicalizeRemote(rawPath)
+		if nid == "" || cp == "" {
+			continue
+		}
+		tab.NodeStates[nid] = NodeNavState{
+			Path:     cp,
+			History:  []string{cp},
+			HistIdx:  0,
+			Selected: map[string]bool{},
+		}
+	}
+}
+
+func restoreTabNodeState(tab *Tab, n agent.NodeInfo) (path string, history []string, histIdx int, selected map[string]bool, anchor string) {
+	selected = map[string]bool{}
+	var root string
+	if len(n.ReadRoots) > 0 {
+		root = CanonicalizeRemote(n.ReadRoots[0])
+	}
+	if tab == nil || tab.NodeStates == nil || n.ID == "" {
+		if root != "" {
+			return root, []string{root}, 0, selected, ""
+		}
+		return "", nil, 0, selected, ""
+	}
+	st, ok := tab.NodeStates[n.ID]
+	savedPath := CanonicalizeRemote(st.Path)
+	allowed := func(p string) bool {
+		return p != "" && len(n.ReadRoots) > 0 && PathIsUnderAny(p, n.ReadRoots)
+	}
+	if !ok || !allowed(savedPath) {
+		if root != "" {
+			return root, []string{root}, 0, selected, ""
+		}
+		return "", nil, 0, selected, ""
+	}
+	filtered := make([]string, 0, len(st.History))
+	mappedIdx := -1
+	for i, h := range st.History {
+		ch := CanonicalizeRemote(h)
+		if !allowed(ch) {
+			continue
+		}
+		if i == st.HistIdx && ch == savedPath {
+			mappedIdx = len(filtered)
+		}
+		filtered = append(filtered, ch)
+	}
+	if len(filtered) == 0 {
+		filtered = []string{savedPath}
+		mappedIdx = 0
+	} else if mappedIdx < 0 || mappedIdx >= len(filtered) || filtered[mappedIdx] != savedPath {
+		for i := len(filtered) - 1; i >= 0; i-- {
+			if filtered[i] == savedPath {
+				mappedIdx = i
+				break
+			}
+		}
+		if mappedIdx < 0 || filtered[mappedIdx] != savedPath {
+			filtered = append(filtered, savedPath)
+			mappedIdx = len(filtered) - 1
+		}
+	}
+	for k, v := range st.Selected {
+		if v && PathIsUnder(k, savedPath) && CanonicalizeRemote(k) != savedPath {
+			selected[k] = true
+		}
+	}
+	if st.SelectAnchor != "" && selected[st.SelectAnchor] {
+		anchor = st.SelectAnchor
+	}
+	return savedPath, filtered, mappedIdx, selected, anchor
 }
 
 // Active returns the currently selected tab, initializing one if needed.
@@ -557,6 +727,9 @@ func (s *Session) resetFolderTransientState() {
 		s.Modal = ModalNone
 		s.deleteModalOpen = false
 	}
+	if s.Modal == ModalPermissions {
+		s.CancelPermissions()
+	}
 }
 
 func (s *Session) persistSave() {
@@ -572,7 +745,7 @@ func (s *Session) persistSave() {
 		if i == s.ActiveIdx {
 			savedActive = len(savedTabs)
 		}
-		savedTabs = append(savedTabs, SavedTab{Node: t.Node, Path: t.Path})
+		savedTabs = append(savedTabs, savedTabFromTab(t))
 	}
 	if savedActive >= len(savedTabs) {
 		savedActive = max(0, len(savedTabs)-1)
@@ -636,6 +809,10 @@ func (s *Session) SyncOverlays() {
 	case ModalDocEdit:
 		if !s.docModalOpen {
 			s.RequestCloseDocEditor()
+		}
+	case ModalPermissions:
+		if !s.permModalOpen {
+			s.CancelPermissions()
 		}
 	}
 }
@@ -719,7 +896,7 @@ func (s *Session) CloseTab(idx int) {
 	}
 	closing := s.Tabs[idx]
 	if closing.Node != "" && len(s.Tabs) > 1 {
-		s.ClosedTabs = append(s.ClosedTabs, SavedTab{Node: closing.Node, Path: closing.Path})
+		s.ClosedTabs = append(s.ClosedTabs, savedTabFromTab(closing))
 		if len(s.ClosedTabs) > 20 {
 			s.ClosedTabs = s.ClosedTabs[len(s.ClosedTabs)-20:]
 		}
@@ -727,7 +904,7 @@ func (s *Session) CloseTab(idx int) {
 	if len(s.Tabs) == 1 {
 		// Replace single tab with clean reset on first available node root.
 		if closing.Node != "" {
-			s.ClosedTabs = append(s.ClosedTabs, SavedTab{Node: closing.Node, Path: closing.Path})
+			s.ClosedTabs = append(s.ClosedTabs, savedTabFromTab(closing))
 		}
 		var node, path string
 		if len(s.Nodes) > 0 {
@@ -778,6 +955,7 @@ func (s *Session) ReopenClosedTab() bool {
 	}
 	s.initialNodeBound = true
 	nt := s.newTabRecord(last.Node, path)
+	hydrateTabNodePaths(nt, last.NodePaths)
 	s.Tabs = append(s.Tabs, nt)
 	s.ActiveIdx = len(s.Tabs) - 1
 	s.resetFolderTransientState()
@@ -788,7 +966,8 @@ func (s *Session) ReopenClosedTab() bool {
 	return true
 }
 
-// SelectNode switches the active tab to nodeID's first shared root.
+// SelectNode switches the active tab to nodeID, restoring its prior navigation
+// state in this tab if available, or clicking the active node again to return to root.
 func (s *Session) SelectNode(nodeID string) {
 	tab := s.Active()
 	n, ok := s.NodeByID(nodeID)
@@ -796,26 +975,43 @@ func (s *Session) SelectNode(nodeID string) {
 	if ok && len(n.ReadRoots) > 0 {
 		root = CanonicalizeRemote(n.ReadRoots[0])
 	}
+	if tab.Node == nodeID && tab.Path != "" {
+		if root != "" && CanonicalizeRemote(tab.Path) != root {
+			_ = s.Navigate(root)
+			return
+		}
+		s.resetFolderTransientState()
+		s.SetStatus("", false)
+		s.loadActiveListing()
+		s.syncSidebarAfterNav()
+		return
+	}
+	snapshotTabNodeState(tab)
 	s.initialNodeBound = true
 	tab.Node = nodeID
-	tab.Path = root
 	tab.Entries = nil
-	tab.Selected = map[string]bool{}
-	tab.SelectAnchor = ""
 	tab.Preview = nil
 	tab.Err = ""
 	tab.ListGen++
 	tab.PreviewGen++
-	if root != "" {
-		tab.History = []string{root}
+	if ok && len(n.ReadRoots) > 0 {
+		p, hist, histIdx, sel, anchor := restoreTabNodeState(tab, n)
+		tab.Path = p
+		tab.History = hist
+		tab.HistIdx = histIdx
+		tab.Selected = sel
+		tab.SelectAnchor = anchor
 	} else {
+		tab.Path = ""
 		tab.History = nil
+		tab.HistIdx = 0
+		tab.Selected = map[string]bool{}
+		tab.SelectAnchor = ""
 		tab.Err = "该节点尚未配置共享目录"
 	}
-	tab.HistIdx = 0
 	s.resetFolderTransientState()
 	s.SetStatus("", false)
-	if root != "" {
+	if tab.Path != "" {
 		s.loadActiveListing()
 	}
 	s.loadNodeInfo(nodeID)
@@ -824,7 +1020,7 @@ func (s *Session) SelectNode(nodeID string) {
 }
 
 // SelectNodePath switches the active tab directly to a folder on nodeID, preserving
-// Back/Forward history when remaining on the same node.
+// Back/Forward history when remaining on the same node or restoring target node history.
 func (s *Session) SelectNodePath(nodeID, path string) error {
 	canon := CanonicalizeRemote(path)
 	if canon == "" {
@@ -844,6 +1040,21 @@ func (s *Session) SelectNodePath(nodeID, path string) error {
 		s.SetStatus(msg, true)
 		return errors.New(msg)
 	}
+	snapshotTabNodeState(tab)
+	var hist []string
+	var histIdx int
+	if tab.NodeStates != nil {
+		if _, hasSaved := tab.NodeStates[nodeID]; hasSaved {
+			_, hist, histIdx, _, _ = restoreTabNodeState(tab, n)
+		}
+	}
+	if len(hist) == 0 || histIdx < 0 || histIdx >= len(hist) {
+		hist = []string{canon}
+		histIdx = 0
+	} else if CanonicalizeRemote(hist[histIdx]) != canon {
+		hist = append(hist[:histIdx+1], canon)
+		histIdx = len(hist) - 1
+	}
 	s.initialNodeBound = true
 	tab.Node = nodeID
 	tab.Path = canon
@@ -854,8 +1065,8 @@ func (s *Session) SelectNodePath(nodeID, path string) error {
 	tab.Err = ""
 	tab.ListGen++
 	tab.PreviewGen++
-	tab.History = []string{canon}
-	tab.HistIdx = 0
+	tab.History = hist
+	tab.HistIdx = histIdx
 	s.resetFolderTransientState()
 	s.SetStatus("", false)
 	s.loadActiveListing()
@@ -1050,8 +1261,8 @@ func (s *Session) SortedEntries() []agent.Entry {
 
 // SelectEntry handles single, Ctrl/Cmd toggle, and Shift range selection on path.
 func (s *Session) SelectEntry(path string, ctrl, shift bool) {
-	if s.Editor.Kind == EditorRename && s.Editor.TargetPath != path {
-		s.CommitOrCancelRenameOnBlur()
+	if (s.Editor.Kind == EditorRename && s.Editor.TargetPath != path) || s.isCreateDraftEditor() {
+		s.CommitOrCancelInlineOnBlur()
 	}
 	tab := s.Active()
 	if tab.Selected == nil {
@@ -1107,8 +1318,8 @@ func (s *Session) ClearSelection() {
 
 // ApplyMarqueeSelection replaces the active tab's selection from a marquee computation, keeping only entries in the active listing.
 func (s *Session) ApplyMarqueeSelection(selected map[string]bool, anchor string) {
-	if s.Editor.Kind == EditorRename {
-		s.CommitOrCancelRenameOnBlur()
+	if s.isInPlaceEditor() {
+		s.CommitOrCancelInlineOnBlur()
 	}
 	tab := s.Active()
 	valid := make(map[string]bool, len(tab.Entries))
@@ -1287,19 +1498,40 @@ func (s *Session) syncPreviewWithSelection() {
 	}
 }
 
-func (s *Session) BeginMkdir() bool {
+func (s *Session) isCreateDraftEditor() bool {
+	return s.Editor.Kind == EditorMkdir || s.Editor.Kind == EditorNewFile
+}
+
+func (s *Session) isInPlaceEditor() bool {
+	return s.Editor.Kind == EditorRename || s.isCreateDraftEditor()
+}
+
+func (s *Session) beginCreateDraft(kind EditorKind, defaultName string) bool {
 	if !s.CanWriteActive() {
 		return false
 	}
 	tab := s.Active()
+	s.Filter = ""
+	tab.Selected = map[string]bool{}
+	tab.SelectAnchor = ""
+	tab.Preview = nil
+	tab.PreviewGen++
 	s.Modal = ModalNone
 	s.ctxMenuOpen = false
 	s.Editor = EditorState{
-		Kind:      EditorMkdir,
-		Text:      UniqueFolderName(tab.Entries),
+		Kind:      kind,
+		Text:      defaultName,
 		NeedFocus: true,
 	}
 	return true
+}
+
+func (s *Session) BeginMkdir() bool {
+	return s.beginCreateDraft(EditorMkdir, UniqueFolderName(s.Active().Entries))
+}
+
+func (s *Session) BeginNewFile() bool {
+	return s.beginCreateDraft(EditorNewFile, UniqueFileName(s.Active().Entries))
 }
 
 func (s *Session) BeginRename() bool {
@@ -1339,19 +1571,97 @@ func (s *Session) CancelEditor() {
 	s.Editor = EditorState{}
 }
 
-// CommitOrCancelRenameOnBlur finalizes or discards an active in-place rename when focus moves away.
-func (s *Session) CommitOrCancelRenameOnBlur() {
-	if s.Editor.Kind != EditorRename {
+// CommitOrCancelInlineOnBlur finalizes or discards an active in-place create/rename when focus moves away.
+func (s *Session) CommitOrCancelInlineOnBlur() {
+	if !s.isInPlaceEditor() {
 		return
 	}
+	kind := s.Editor.Kind
 	if strings.TrimSpace(s.Editor.Text) == "" {
 		s.CancelEditor()
 		return
 	}
 	if err := s.CommitEditor(); err != nil {
-		s.SetStatus("重命名失败: "+err.Error(), true)
+		prefix := "重命名失败: "
+		if kind == EditorMkdir || kind == EditorNewFile {
+			prefix = "创建失败: "
+		}
+		s.SetStatus(prefix+err.Error(), true)
 		s.CancelEditor()
 	}
+}
+
+func (s *Session) commitCreateEntry(isDir bool) error {
+	tab := s.Active()
+	if !s.CanWriteActive() {
+		msg := "当前目录只读，无法新建文件"
+		if isDir {
+			msg = "当前目录只读，无法新建文件夹"
+		}
+		err := errors.New(msg)
+		s.Editor.Err = err.Error()
+		return err
+	}
+	clean, err := ValidateName(s.Editor.Text)
+	if err != nil {
+		s.Editor.Err = err.Error()
+		return err
+	}
+	newPath := JoinRemote(tab.Path, clean)
+	nodeID, dir := tab.Node, tab.Path
+	if s.Client == nil {
+		cmpTarget := remoteCompareForm(CanonicalizeRemote(newPath))
+		for _, e := range tab.Entries {
+			if remoteCompareForm(CanonicalizeRemote(e.Path)) == cmpTarget {
+				msg := "目标文件已存在"
+				if isDir {
+					msg = "目标文件夹已存在"
+				}
+				err := errors.New(msg)
+				s.Editor.Err = err.Error()
+				return err
+			}
+		}
+		s.Editor = EditorState{}
+		tab.Entries = append(tab.Entries, agent.Entry{Name: clean, Path: newPath, IsDir: isDir, ModTime: s.nowFn()})
+		tab.Selected = map[string]bool{newPath: true}
+		tab.SelectAnchor = newPath
+		s.syncPreviewWithSelection()
+		if isDir {
+			s.SetStatus("已创建文件夹 "+clean, false)
+		} else {
+			s.SetStatus("已创建文件 "+clean, false)
+		}
+		return nil
+	}
+	s.Editor = EditorState{}
+	s.launchAsync(func() func() {
+		var opErr error
+		if isDir {
+			opErr = s.Client.Mkdir(s.ctx, nodeID, newPath)
+		} else {
+			_, opErr = s.Client.WriteFile(s.ctx, agent.WriteFileRequest{
+				Node:         nodeID,
+				Path:         newPath,
+				Data:         nil,
+				ExpectedSize: -1,
+				CreateOnly:   true,
+			})
+		}
+		return func() {
+			if opErr != nil {
+				s.SetStatus("创建失败: "+opErr.Error(), true)
+				return
+			}
+			s.SetStatus("已创建 "+clean, false)
+			if t := s.Active(); t.Node == nodeID && t.Path == dir {
+				t.Selected = map[string]bool{newPath: true}
+				t.SelectAnchor = newPath
+				s.loadActiveListing()
+			}
+		}
+	})
+	return nil
 }
 
 func (s *Session) CommitEditor() error {
@@ -1367,38 +1677,9 @@ func (s *Session) CommitEditor() error {
 		}
 		return nil
 	case EditorMkdir:
-		if !s.CanWriteActive() {
-			err := errors.New("当前目录只读，无法新建文件夹")
-			s.Editor.Err = err.Error()
-			return err
-		}
-		clean, err := ValidateName(s.Editor.Text)
-		if err != nil {
-			s.Editor.Err = err.Error()
-			return err
-		}
-		newPath := JoinRemote(tab.Path, clean)
-		nodeID, dir := tab.Node, tab.Path
-		s.Editor = EditorState{}
-		if s.Client == nil {
-			tab.Entries = append(tab.Entries, agent.Entry{Name: clean, Path: newPath, IsDir: true, ModTime: s.nowFn()})
-			s.SetStatus("已创建文件夹 "+clean, false)
-			return nil
-		}
-		s.launchAsync(func() func() {
-			err := s.Client.Mkdir(s.ctx, nodeID, newPath)
-			return func() {
-				if err != nil {
-					s.SetStatus("创建失败: "+err.Error(), true)
-					return
-				}
-				s.SetStatus("已创建 "+clean, false)
-				if s.Active().Node == nodeID && s.Active().Path == dir {
-					s.loadActiveListing()
-				}
-			}
-		})
-		return nil
+		return s.commitCreateEntry(true)
+	case EditorNewFile:
+		return s.commitCreateEntry(false)
 	case EditorRename:
 		if !s.CanWriteActive() {
 			err := errors.New("当前目录只读，无法重命名")
@@ -1844,6 +2125,13 @@ func (s *Session) SetDensity(pref DensityPref) {
 	s.persistSave()
 }
 
+// RelaunchApp restarts the application when wired to the desktop runtime.
+func (s *Session) RelaunchApp() {
+	if s.onRelaunchApp != nil {
+		s.onRelaunchApp()
+	}
+}
+
 // SetSidebarWidth updates the expanded sidebar width, clamping to bounds and optionally saving.
 func (s *Session) SetSidebarWidth(w float32, persist bool) {
 	s.SidebarWidth = ClampSidebarWidth(w)
@@ -1874,6 +2162,11 @@ func (s *Session) SetRenderMode(pref RenderModePref) {
 		s.onRenderModeChange(pref)
 	}
 	s.persistSave()
+}
+
+// RenderModeRestartNeeded reports whether changing rendering mode awaits an app relaunch.
+func (s *Session) RenderModeRestartNeeded() bool {
+	return !s.RenderModeEnvOverride && s.RenderMode != s.StartupRenderMode
 }
 
 // SetSyncSidebarTree toggles automatic left-tree expansion to the active folder and persists immediately.
@@ -1914,10 +2207,10 @@ func (s *Session) CancelClosePrompt() {
 	s.closeModalOpen = false
 }
 
-// ChooseCloseAction resolves the close prompt ("tray" or "quit"), persisting when remembered.
+// ChooseCloseAction resolves the close prompt ("minimize", "tray", or "quit"), persisting when remembered.
 func (s *Session) ChooseCloseAction(action CloseActionPref) {
 	action = sanitizeCloseAction(action)
-	if s.CloseRemember && (action == CloseActionTray || action == CloseActionQuit) {
+	if s.CloseRemember && (action == CloseActionMinimize || action == CloseActionTray || action == CloseActionQuit) {
 		s.CloseAction = action
 		s.persistSave()
 	}
@@ -1926,6 +2219,10 @@ func (s *Session) ChooseCloseAction(action CloseActionPref) {
 	}
 	s.closeModalOpen = false
 	switch action {
+	case CloseActionMinimize:
+		if s.onMinimizeWindow != nil {
+			s.onMinimizeWindow()
+		}
 	case CloseActionTray:
 		if s.onHideWindow != nil {
 			s.onHideWindow()
@@ -2070,6 +2367,113 @@ func (s *Session) OpenDaemonGuide() {
 	s.daemonModalOpen = true
 }
 
+func (s *Session) BeginPermissions() bool {
+	if !s.CanWriteActive() {
+		return false
+	}
+	sel := s.SelectedEntries()
+	if len(sel) != 1 || sel[0].IsSymlink {
+		return false
+	}
+	tab := s.Active()
+	var nodeOS string
+	if n, ok := s.NodeByID(tab.Node); ok {
+		nodeOS = ResolveNodeOS(n.OS, n.ID, n.Name)
+	} else if s.Info != nil && s.Info.OS != "" {
+		nodeOS = s.Info.OS
+	}
+	s.ctxMenuOpen = false
+	s.mobileDetailsOpen = false
+	s.PermEditor = NewPermEditorState(tab.Node, sel[0], PermPlatformForOS(nodeOS))
+	s.Modal = ModalPermissions
+	s.permModalOpen = true
+	return true
+}
+
+func (s *Session) CancelPermissions() {
+	if s.Modal == ModalPermissions {
+		s.Modal = ModalNone
+	}
+	s.permModalOpen = false
+	s.PermEditor = PermEditorState{}
+}
+
+func (s *Session) CommitPermissions() bool {
+	if s.Modal != ModalPermissions {
+		return false
+	}
+	pe := &s.PermEditor
+	if !s.CanWritePath(pe.Node, pe.Path) || !pe.CanSubmit() {
+		return false
+	}
+	nodeID := pe.Node
+	targetPath := pe.Path
+	plat := pe.Platform
+	wantMode := pe.Mode
+	wantRO := pe.ReadOnly
+
+	if s.Client == nil {
+		for _, t := range s.Tabs {
+			if t.Node != nodeID {
+				continue
+			}
+			for i := range t.Entries {
+				if CanonicalizeRemote(t.Entries[i].Path) == CanonicalizeRemote(targetPath) {
+					if plat == PermPlatformWindows {
+						t.Entries[i].ReadOnly = wantRO
+						if wantRO {
+							t.Entries[i].Perm &^= 0o222
+						} else {
+							t.Entries[i].Perm |= 0o200
+						}
+					} else {
+						t.Entries[i].Perm = wantMode
+						t.Entries[i].Mode = FormatSymbolicMode(wantMode)
+						t.Entries[i].ReadOnly = wantMode&0o222 == 0
+					}
+				}
+			}
+		}
+		s.CancelPermissions()
+		s.SetStatus("已更新权限", false)
+		return true
+	}
+
+	pe.Saving = true
+	pe.Err = ""
+	req := agent.ChmodRequest{Node: nodeID, Path: targetPath}
+	if plat == PermPlatformWindows {
+		req.ReadOnly = &wantRO
+	} else {
+		req.Mode = &wantMode
+	}
+
+	s.launchAsync(func() func() {
+		updated, err := s.Client.Chmod(s.ctx, req)
+		return func() {
+			if s.Modal != ModalPermissions || CanonicalizeRemote(s.PermEditor.Path) != CanonicalizeRemote(targetPath) {
+				return
+			}
+			s.PermEditor.Saving = false
+			if err != nil {
+				s.PermEditor.Err = "修改权限失败: " + err.Error()
+				return
+			}
+			if t := s.Active(); t.Node == nodeID {
+				for i := range t.Entries {
+					if CanonicalizeRemote(t.Entries[i].Path) == CanonicalizeRemote(targetPath) {
+						t.Entries[i] = updated
+					}
+				}
+			}
+			s.CancelPermissions()
+			s.SetStatus("已更新权限", false)
+			s.loadActiveListing()
+		}
+	})
+	return true
+}
+
 func (s *Session) CloseModal() {
 	switch s.Modal {
 	case ModalSettings:
@@ -2081,6 +2485,8 @@ func (s *Session) CloseModal() {
 		s.daemonModalOpen = false
 	case ModalDocEdit:
 		s.RequestCloseDocEditor()
+	case ModalPermissions:
+		s.CancelPermissions()
 	}
 }
 
@@ -2399,15 +2805,30 @@ func (s *Session) loadActiveListing() {
 			}
 			t.Entries = listing.Entries
 			s.UpdateSidebarDirCache(nodeID, path, listing.Entries)
-			// Prune any selection that no longer exists in listing.
-			present := make(map[string]bool, len(listing.Entries))
+			// Prune stale selections and normalize path keys to match fresh listing entries.
+			presentByCmp := make(map[string]string, len(listing.Entries))
 			for _, e := range listing.Entries {
-				present[e.Path] = true
+				presentByCmp[remoteCompareForm(CanonicalizeRemote(e.Path))] = e.Path
 			}
-			for selPath := range t.Selected {
-				if !present[selPath] {
-					delete(t.Selected, selPath)
+			nextSel := make(map[string]bool, len(t.Selected))
+			for selPath, ok := range t.Selected {
+				if !ok {
+					continue
 				}
+				if realPath, exists := presentByCmp[remoteCompareForm(CanonicalizeRemote(selPath))]; exists {
+					nextSel[realPath] = true
+				}
+			}
+			t.Selected = nextSel
+			if t.SelectAnchor != "" {
+				if realPath, exists := presentByCmp[remoteCompareForm(CanonicalizeRemote(t.SelectAnchor))]; exists {
+					t.SelectAnchor = realPath
+				} else {
+					t.SelectAnchor = ""
+				}
+			}
+			if t == s.Active() {
+				s.syncPreviewWithSelection()
 			}
 			s.syncDropTarget()
 		}

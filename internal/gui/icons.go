@@ -20,6 +20,7 @@ const (
 	PathTrash          = "M3 6h18M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2M10 11v6M14 11v6"
 	PathRefresh        = "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8M21 3v5h-5M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16M8 16H3v5"
 	PathFolderPlus     = "M12 10v6M9 13h6M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
+	PathFilePlus       = "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7ZM14 2v4a2 2 0 0 0 2 2h4M9 15h6M12 12v6"
 	PathChevronLeft    = "m15 18-6-6 6-6"
 	PathChevronRight   = "m9 18 6-6-6-6"
 	PathArrowUp        = "m5 12 7-7 7 7M12 19V5"
@@ -61,6 +62,7 @@ var (
 		PathTrash:          ui.MustParsePath(PathTrash),
 		PathRefresh:        ui.MustParsePath(PathRefresh),
 		PathFolderPlus:     ui.MustParsePath(PathFolderPlus),
+		PathFilePlus:       ui.MustParsePath(PathFilePlus),
 		PathChevronLeft:    ui.MustParsePath(PathChevronLeft),
 		PathChevronRight:   ui.MustParsePath(PathChevronRight),
 		PathArrowUp:        ui.MustParsePath(PathArrowUp),

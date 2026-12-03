@@ -157,6 +157,9 @@ func (c *Client) WriteFile(ctx context.Context, req WriteFileRequest) (Entry, er
 	if req.Force {
 		httpReq.Header.Set("X-Force", "1")
 	}
+	if req.CreateOnly {
+		httpReq.Header.Set("X-Create-Only", "1")
+	}
 	if req.ExpectedMtimeUnix != 0 {
 		httpReq.Header.Set("X-Expected-Mtime-Unix", strconv.FormatInt(req.ExpectedMtimeUnix, 10))
 	}
@@ -207,6 +210,12 @@ func (c *Client) Rename(ctx context.Context, node, from, to string) error {
 
 func (c *Client) Delete(ctx context.Context, node, path string) error {
 	return c.do(ctx, http.MethodPost, "/v1/fs/delete", map[string]string{"node": node, "path": path}, nil)
+}
+
+func (c *Client) Chmod(ctx context.Context, req ChmodRequest) (Entry, error) {
+	var out Entry
+	err := c.do(ctx, http.MethodPost, "/v1/fs/chmod", req, &out)
+	return out, err
 }
 
 func (c *Client) StartTransfer(ctx context.Context, req TransferRequest) (Transfer, error) {

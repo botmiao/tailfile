@@ -81,6 +81,75 @@ func TestDocFileLocalReadWriteAndEmpty(t *testing.T) {
 	assertNoPartials(t, dir)
 }
 
+func TestDocFileCreateOnlyRejectsExistingAndReadOnly(t *testing.T) {
+	_, ts, dir := newLocal(t, true)
+	defer ts.Close()
+	c := localClient(ts)
+	ctx := context.Background()
+
+	fresh := filepath.Join(dir, "fresh.txt")
+	ent, err := c.WriteFile(ctx, WriteFileRequest{
+		Path:         fresh,
+		Data:         nil,
+		ExpectedSize: -1,
+		CreateOnly:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ent.Name != "fresh.txt" || ent.Size != 0 || ent.IsDir {
+		t.Fatalf("unexpected fresh file entry: %+v", ent)
+	}
+	if raw, err := os.ReadFile(fresh); err != nil || len(raw) != 0 {
+		t.Fatalf("expected 0-byte file on disk, got %q (err=%v)", raw, err)
+	}
+	assertNoPartials(t, dir)
+
+	existing := filepath.Join(dir, "existing.txt")
+	if err := os.WriteFile(existing, []byte("keep-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.WriteFile(ctx, WriteFileRequest{
+		Path:         existing,
+		Data:         nil,
+		ExpectedSize: -1,
+		CreateOnly:   true,
+	})
+	var wc *WriteConflictError
+	if !errors.As(err, &wc) || wc.Code != "exists" {
+		t.Fatalf("expected WriteConflictError{Code: exists}, got %T %v", err, err)
+	}
+	if got, _ := os.ReadFile(existing); string(got) != "keep-content" {
+		t.Fatalf("CreateOnly overwrote existing content: got %q", got)
+	}
+
+	sub := filepath.Join(dir, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.WriteFile(ctx, WriteFileRequest{
+		Path:         sub,
+		Data:         nil,
+		ExpectedSize: -1,
+		CreateOnly:   true,
+	}); err == nil {
+		t.Fatal("expected error creating file over existing directory")
+	}
+
+	_, roTS, roDir := newLocal(t, false)
+	defer roTS.Close()
+	roClient := localClient(roTS)
+	var se *StatusError
+	if _, err := roClient.WriteFile(ctx, WriteFileRequest{
+		Path:         filepath.Join(roDir, "denied.txt"),
+		Data:         nil,
+		ExpectedSize: -1,
+		CreateOnly:   true,
+	}); !errors.As(err, &se) || se.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on read-only CreateOnly, got %v", err)
+	}
+}
+
 func TestDocFileConflictDetectionAndForce(t *testing.T) {
 	_, ts, dir := newLocal(t, true)
 	defer ts.Close()

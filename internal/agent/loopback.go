@@ -109,6 +109,9 @@ func StartLoopback(owner string, chunk int, specs []LoopSpec) (*Loopback, error)
 	var nodes []*loopNode
 	for _, spec := range specs {
 		srv := newServer(spec.ID, "loopback", owner, Roots{Read: spec.Read, Write: spec.Write}, chunk)
+		if spec.OS != "" {
+			srv.osName = spec.OS
+		}
 		srv.allowPeerHeader = true
 		srv.peers = peers
 		srv.whois = srv.loopbackWhoIs

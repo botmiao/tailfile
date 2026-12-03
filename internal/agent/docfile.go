@@ -19,7 +19,8 @@ const MaxEditableFileBytes int64 = 4 << 20
 
 // WriteFileRequest writes raw bytes to a node path with optional optimistic checks.
 // ExpectedMtimeUnix == 0 disables the mtime precondition; ExpectedSize < 0 disables
-// the size precondition. Force skips pre-write modification checks.
+// the size precondition. Force skips pre-write modification checks. CreateOnly fails
+// with HTTP 409 if the destination already exists instead of overwriting.
 type WriteFileRequest struct {
 	Node              string
 	Path              string
@@ -27,6 +28,7 @@ type WriteFileRequest struct {
 	ExpectedMtimeUnix int64
 	ExpectedSize      int64
 	Force             bool
+	CreateOnly        bool
 }
 
 // WriteConflictError is returned with HTTP 409 when a file changed or disappeared
@@ -49,6 +51,8 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 
 	forceHdr := strings.TrimSpace(r.Header.Get("X-Force"))
 	force := forceHdr == "1" || strings.EqualFold(forceHdr, "true")
+	createOnlyHdr := strings.TrimSpace(r.Header.Get("X-Create-Only"))
+	createOnly := createOnlyHdr == "1" || strings.EqualFold(createOnlyHdr, "true")
 
 	var hasExpectedMtime bool
 	var expectedMtime int64
@@ -102,6 +106,14 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, statusErr(http.StatusConflict, "destination is a directory"))
 				return
 			}
+			if createOnly {
+				writeJSON(w, http.StatusConflict, WriteConflictError{
+					Msg:     "目标文件已存在",
+					Code:    "exists",
+					Current: cur,
+				})
+				return
+			}
 			if (hasExpectedMtime && cur.ModTime.UnixNano() != expectedMtime) ||
 				(hasExpectedSize && cur.Size != expectedSize) {
 				writeJSON(w, http.StatusConflict, WriteConflictError{
@@ -134,7 +146,8 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 		mtimeUnix = 1
 	}
 
-	up, err := api.StartUpload(r.Context(), path, int64(len(data)), mtimeUnix, "", true)
+	overwrite := !createOnly || force
+	up, err := api.StartUpload(r.Context(), path, int64(len(data)), mtimeUnix, "", overwrite)
 	if err != nil {
 		writeErr(w, err)
 		return

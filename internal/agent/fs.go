@@ -26,6 +26,7 @@ func (s *Server) Info() Info {
 	return Info{
 		Name:       s.name,
 		Version:    Version,
+		OS:         s.osName,
 		Owner:      owner,
 		ReadOnly:   s.roots.ReadOnly(),
 		ReadRoots:  append([]string(nil), s.roots.Read...),
@@ -84,6 +85,7 @@ func (s *Server) list(roots Roots, path string) (Listing, error) {
 			}
 		} else {
 			ent.IsDir = info.IsDir()
+			ent.Perm, ent.ReadOnly = entryPermInfo(full, info)
 		}
 		out = append(out, ent)
 	}
@@ -128,6 +130,8 @@ func (s *Server) stat(roots Roots, path string) (Entry, error) {
 				ent.ModTime = st.ModTime()
 			}
 		}
+	} else {
+		ent.Perm, ent.ReadOnly = entryPermInfo(clean, info)
 	}
 	return ent, nil
 }

@@ -37,9 +37,10 @@ const (
 type CloseActionPref string
 
 const (
-	CloseActionAsk  CloseActionPref = "ask"
-	CloseActionTray CloseActionPref = "tray"
-	CloseActionQuit CloseActionPref = "quit"
+	CloseActionAsk      CloseActionPref = "ask"
+	CloseActionMinimize CloseActionPref = "minimize"
+	CloseActionTray     CloseActionPref = "tray"
+	CloseActionQuit     CloseActionPref = "quit"
 )
 
 // RenderModePref selects GPU-accelerated or low-memory software rendering.
@@ -87,10 +88,11 @@ func ClampDetailsWidth(w float32) float32 {
 	return w
 }
 
-// SavedTab stores one persisted node/path pair.
+// SavedTab stores one persisted tab's active node/path and per-node remembered paths.
 type SavedTab struct {
-	Node string `json:"node"`
-	Path string `json:"path"`
+	Node      string            `json:"node"`
+	Path      string            `json:"path"`
+	NodePaths map[string]string `json:"nodePaths,omitempty"`
 }
 
 // UiPersist is the persisted desktop/mobile layout & tab snapshot.
@@ -131,7 +133,7 @@ func defaultPersist() UiPersist {
 		SidebarWidth:        DefaultSidebarWidth,
 		DetailsWidth:        DefaultDetailsWidth,
 		CloseAction:         CloseActionAsk,
-		RenderMode:          RenderModeGPU,
+		RenderMode:          RenderModeSoftware,
 		SyncSidebarTree:     false,
 		AutoEnterSingleRoot: boolPtr(true),
 		SortKey:             SortName,
@@ -141,7 +143,7 @@ func defaultPersist() UiPersist {
 
 func sanitizeCloseAction(pref CloseActionPref) CloseActionPref {
 	switch pref {
-	case CloseActionAsk, CloseActionTray, CloseActionQuit:
+	case CloseActionAsk, CloseActionMinimize, CloseActionTray, CloseActionQuit:
 		return pref
 	default:
 		return CloseActionAsk
@@ -153,7 +155,7 @@ func sanitizeRenderMode(pref RenderModePref) RenderModePref {
 	case RenderModeGPU, RenderModeSoftware:
 		return pref
 	default:
-		return RenderModeGPU
+		return RenderModeSoftware
 	}
 }
 
@@ -168,6 +170,10 @@ func applyRenderModeEnv(pref RenderModePref, externalOverride bool) {
 	}
 }
 
+// applyRelaunchRenderModeEnv prepares MYGO_GPU for the child process spawned by mygo.App.Relaunch.
+func applyRelaunchRenderModeEnv(pref RenderModePref) {
+	applyRenderModeEnv(pref, false)
+}
 func (p *UiPersist) sanitize() {
 	switch p.Theme {
 	case ThemePrefLight, ThemePrefDark, ThemePrefSystem:
