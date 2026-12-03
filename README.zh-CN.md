@@ -17,9 +17,9 @@
 
 | 平台 | 架构 | 当前状态 | 分发方式 |
 | --- | --- | --- | --- |
-| **Windows** | `amd64`、`arm64` | 已支持（`v0.2.0`） | `install.ps1` / `.zip` |
-| **macOS** | `amd64`、`arm64` | 已支持（`v0.2.0`） | `install.sh` / `.tar.gz` |
-| **Linux** | `amd64`、`arm64` | 已支持（`v0.2.0`） | `install.sh` / `.tar.gz` |
+| **Windows** | `amd64`、`arm64` | 已支持（`v0.3.0`） | `install.ps1` / `.zip` |
+| **macOS** | `amd64`、`arm64` | 已支持（`v0.3.0`） | `install.sh` / `.tar.gz` |
+| **Linux** | `amd64`、`arm64` | 已支持（`v0.3.0`） | `install.sh` / `.tar.gz` |
 | **Android / iOS** | `arm64` | 规划中（Roadmap） | 代码中已完成 `<820pt` 响应式移动端界面；移动端 `tsnet` 登录与 `.apk`/`.ipa` 安装包将在后续版本发布 |
 
 ## 前置条件
@@ -41,7 +41,7 @@
 irm https://github.com/botmiao/tailfile/releases/latest/download/install.ps1 | iex
 ```
 
-支持通过环境变量自定义行为：`TAILFILE_VERSION=0.2.0`、`TAILFILE_INSTALL_DIR`、`TAILFILE_SERVICE=1`（同时注册当前用户后台登录任务）。
+支持通过环境变量自定义行为：`TAILFILE_VERSION=0.3.0`、`TAILFILE_INSTALL_DIR`、`TAILFILE_SERVICE=1`（同时注册当前用户后台登录任务）。
 
 ### Linux 与 macOS
 
@@ -71,9 +71,9 @@ curl -fsSL https://github.com/botmiao/tailfile/releases/latest/download/install.
   - 默认将 `~/Tailfile` 作为可读写共享根目录开箱即用（传入 `--read-only` 或只传 `--read` 时保持只读）。
 - **Tailnet 点对点传输**：节点间直接复制文件，支持分块断点续传（`.tailfile-partial`）、SHA-256 完整性校验，以及不可误关的冲突处理弹窗（覆盖 / 跳过 / 取消，支持「对后续冲突应用相同操作」）。
 - **根目录沙箱与边界防护**：所有读写严格限制在 `--read` / `--write` 根目录及 Tailscale ACL `tailfile.dev/cap/files` 授权范围内，请求时实时解析符号链接并拒绝越界路径，`:8644` 拒绝浏览器 CORS/Fetch 请求头（`Origin`、`Sec-Fetch-*`）及非 Tailnet `Host` 头。
-- **原生桌面交互与密度调节**：
-  - 支持浅色 / 深色 / 跟随系统主题、「自动 / 紧凑 / 标准 / 宽松」四档布局密度设置，以及桌面端渲染模式切换（GPU 加速 / 软件渲染低内存模式，保存在 `<StateDir>/ui.json`）。
-  - 支持多标签页（`Ctrl/Cmd+T` 新建设备选择页、`Ctrl/Cmd+W` 或中键关闭、`Ctrl/Cmd+Shift+T` 恢复关闭页、侧边栏中键或右键在新标签页打开）、可收起侧边栏与懒加载目录树（`ui.Outline`，支持单根展平与自动定位）、面包屑导航、列表/图标视图、桌面端空白拖拽框选、图片/文本/PDF 预览、内置 UTF-8 文本编辑器（`Ctrl/Cmd+S`、`Ctrl/Cmd+F`、保留 LF/CRLF、只读节点全文查看）以及系统文件拖入/拖出。
+- **原生桌面交互与低开销设计**：
+  - 支持浅色 / 深色 / 跟随系统主题、四档布局密度（自动 / 紧凑 / 标准 / 宽松）、桌面端图形渲染切换（默认采用低内存 CPU 软渲染，可在设置中切换 GPU 硬件加速并一键重启生效，保存在 `<StateDir>/ui.json`），以及桌面关闭行为偏好（每次询问、最小化到任务栏、隐藏到托盘释放窗口与显存资源、直接退出）。
+  - 支持多标签页（`Ctrl/Cmd+T` 新建设备选择页、`Ctrl/Cmd+W` 或中键关闭、`Ctrl/Cmd+Shift+T` 恢复关闭页、侧边栏中键或右键在新标签页打开）并按设备记忆独立浏览目录与历史、可收起侧边栏与懒加载目录树（`ui.Outline`，支持单根展平与自动定位）、面包屑导航、列表/图标视图及空白处右键菜单、原地新建文件/文件夹与重命名、桌面端空白拖拽框选、跨平台权限编辑（POSIX 八进制/符号模式与 Windows 只读属性）、图片/文本/PDF 预览、内置 UTF-8 文本编辑器（`Ctrl/Cmd+S`、`Ctrl/Cmd+F`、保留 LF/CRLF、只读节点全文查看）以及系统文件拖入/拖出。
   - **5 节点离线演示（`tailfile --demo`）**：内置隔离演示集群，包含 `alpha`（macOS，可写）、`beta`（Windows，可写）、`gamma`（Linux，只读）、`pixel`（Android，只读）和 `phone`（iOS，只读）。
 
 ## 快速开始
@@ -113,7 +113,7 @@ tailfile agent --read /srv/share --write /srv/drop
 | `tailfile --demo` | 启动内置 5 节点内存演示 Tailnet |
 | `tailfile agent [flags]` | 运行无头后台节点（监听 Tailnet `:8644`，未传 `--local` 时关闭本地端口） |
 | `tailfile service <install\|uninstall\|start\|stop\|status> [flags]` | 免管理员权限管理当前用户后台服务 |
-| `tailfile version` / `--version` | 打印当前版本（`0.2.0`） |
+| `tailfile version` / `--version` | 打印当前版本（`0.3.0`） |
 | `tailfile help` / `--help` | 查看命令与参数说明 |
 
 ### 常用参数

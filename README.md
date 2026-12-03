@@ -17,9 +17,9 @@ Install one executable everywhere: run `tailfile` directly for zero-config deskt
 
 | Platform | Architectures | Status | Distribution |
 | --- | --- | --- | --- |
-| **Windows** | `amd64`, `arm64` | Supported (`v0.2.0`) | `install.ps1` / `.zip` |
-| **macOS** | `amd64`, `arm64` | Supported (`v0.2.0`) | `install.sh` / `.tar.gz` |
-| **Linux** | `amd64`, `arm64` | Supported (`v0.2.0`) | `install.sh` / `.tar.gz` |
+| **Windows** | `amd64`, `arm64` | Supported (`v0.3.0`) | `install.ps1` / `.zip` |
+| **macOS** | `amd64`, `arm64` | Supported (`v0.3.0`) | `install.sh` / `.tar.gz` |
+| **Linux** | `amd64`, `arm64` | Supported (`v0.3.0`) | `install.sh` / `.tar.gz` |
 | **Android / iOS** | `arm64` | Roadmap | Responsive `<820pt` mobile UI is ready in code; mobile `tsnet` login and `.apk`/`.ipa` installers are planned next |
 
 ## Prerequisites
@@ -41,7 +41,7 @@ Installs `tailfile.exe` into `%LOCALAPPDATA%\Tailfile`, verifies SHA-256 against
 irm https://github.com/botmiao/tailfile/releases/latest/download/install.ps1 | iex
 ```
 
-Optional environment overrides: `TAILFILE_VERSION=0.2.0`, `TAILFILE_INSTALL_DIR`, `TAILFILE_SERVICE=1` (also registers the per-user logon task).
+Optional environment overrides: `TAILFILE_VERSION=0.3.0`, `TAILFILE_INSTALL_DIR`, `TAILFILE_SERVICE=1` (also registers the per-user logon task).
 
 ### Linux & macOS
 
@@ -113,7 +113,7 @@ tailfile agent --read /srv/share --write /srv/drop
 | `tailfile --demo` | Open GUI with isolated 5-node in-memory demo Tailnet |
 | `tailfile agent [flags]` | Run headless background agent (`:8644` on Tailnet; loopback API off unless `--local` is set) |
 | `tailfile service <install\|uninstall\|start\|stop\|status> [flags]` | Manage per-user background daemon without root/admin privileges |
-| `tailfile version` / `--version` | Print Tailfile version (`0.2.0`) |
+| `tailfile version` / `--version` | Print Tailfile version (`0.3.0`) |
 | `tailfile help` / `--help` | Show CLI usage and flags |
 
 ### Common Flags
