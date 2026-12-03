@@ -259,14 +259,20 @@ func identityFromWhoIs(who *apitype.WhoIsResponse) Identity {
 	return id
 }
 
+var ownerRetrySteps = []time.Duration{
+	3 * time.Second,
+	7 * time.Second,
+	13 * time.Second,
+	23 * time.Second,
+}
+
 func watchOwner(ctx context.Context, lc *local.Client, srv *Server, configured string) error {
 	if strings.TrimSpace(configured) != "" {
 		srv.setOwner(configured)
 		log.Printf("tailfile owner (configured): %s", configured)
 		return nil
 	}
-	tick := time.NewTicker(2 * time.Second)
-	defer tick.Stop()
+	step := 0
 	for {
 		login, tagged, ok := selfIdentity(ctx, lc)
 		if ok {
@@ -278,10 +284,15 @@ func watchOwner(ctx context.Context, lc *local.Client, srv *Server, configured s
 			log.Printf("tailfile owner (this node's tailnet user): %s", owner)
 			return nil
 		}
+		timer := time.NewTimer(ownerRetrySteps[step])
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil
-		case <-tick.C:
+		case <-timer.C:
+		}
+		if step+1 < len(ownerRetrySteps) {
+			step++
 		}
 	}
 }
@@ -289,7 +300,7 @@ func watchOwner(ctx context.Context, lc *local.Client, srv *Server, configured s
 func selfIdentity(ctx context.Context, lc *local.Client) (login string, tagged, ok bool) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	st, err := lc.Status(ctx)
+	st, err := lc.StatusWithoutPeers(ctx)
 	if err != nil || st == nil || st.Self == nil {
 		return "", false, false
 	}
@@ -303,26 +314,151 @@ func selfIdentity(ctx context.Context, lc *local.Client) (login string, tagged, 
 	return login, tagged, true
 }
 
-type tsResolver struct {
-	lc   *local.Client
-	srv  *Server
-	port int
-	http *http.Client
+const defaultNodesCacheTTL = 17 * time.Second
 
-	mu    sync.Mutex
-	cache []NodeInfo
-	at    time.Time
+var defaultPeerProbeTTLs = []time.Duration{
+	19 * time.Second,
+	23 * time.Second,
+	29 * time.Second,
+	31 * time.Second,
+	37 * time.Second,
+}
+
+type cachedPeerProbe struct {
+	at        time.Time
+	agentURL  string
+	agentOK   bool
+	readOnly  bool
+	readRoots []string
+}
+
+type nodesCall struct {
+	done  chan struct{}
+	nodes []NodeInfo
+	err   error
+}
+
+type tsResolver struct {
+	lc       *local.Client
+	srv      *Server
+	port     int
+	http     *http.Client
+	ttl      time.Duration
+	peerTTLs []time.Duration
+
+	mu        sync.Mutex
+	cache     []NodeInfo
+	at        time.Time
+	peerCache map[string]cachedPeerProbe
+	inflight  *nodesCall
+}
+
+func cloneNodeInfoSlice(src []NodeInfo) []NodeInfo {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]NodeInfo, len(src))
+	for i, n := range src {
+		if len(n.ReadRoots) > 0 {
+			n.ReadRoots = append([]string(nil), n.ReadRoots...)
+		}
+		if len(n.Addrs) > 0 {
+			n.Addrs = append([]string(nil), n.Addrs...)
+		}
+		out[i] = n
+	}
+	return out
 }
 
 func (r *tsResolver) Nodes(ctx context.Context) ([]NodeInfo, error) {
-	r.mu.Lock()
-	if time.Since(r.at) < 3*time.Second && r.cache != nil {
-		out := append([]NodeInfo(nil), r.cache...)
-		r.mu.Unlock()
-		return out, nil
-	}
-	r.mu.Unlock()
+	return r.nodes(ctx, false)
+}
 
+func (r *tsResolver) RefreshNodes(ctx context.Context) ([]NodeInfo, error) {
+	return r.nodes(ctx, true)
+}
+
+func (r *tsResolver) peerProbeTTL(id string) time.Duration {
+	if len(r.peerTTLs) > 0 {
+		return r.peerTTLs[peerBucket(id, len(r.peerTTLs))]
+	}
+	if r.ttl > 0 {
+		return r.ttl
+	}
+	return defaultPeerProbeTTLs[peerBucket(id, len(defaultPeerProbeTTLs))]
+}
+
+func peerBucket(id string, n int) int {
+	if n <= 1 {
+		return 0
+	}
+	var h uint32 = 2166136261
+	for i := 0; i < len(id); i++ {
+		h ^= uint32(id[i])
+		h *= 16777619
+	}
+	return int(h % uint32(n))
+}
+
+func (r *tsResolver) nodes(ctx context.Context, force bool) ([]NodeInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ttl := r.ttl
+	if ttl <= 0 {
+		ttl = defaultNodesCacheTTL
+	}
+	for {
+		r.mu.Lock()
+		if !force && r.cache != nil && time.Since(r.at) < ttl {
+			out := cloneNodeInfoSlice(r.cache)
+			r.mu.Unlock()
+			return out, nil
+		}
+		if r.inflight != nil {
+			call := r.inflight
+			r.mu.Unlock()
+			select {
+			case <-call.done:
+				if force {
+					continue
+				}
+				if call.err != nil {
+					if (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+						continue
+					}
+					return nil, call.err
+				}
+				return cloneNodeInfoSlice(call.nodes), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		call := &nodesCall{done: make(chan struct{})}
+		r.inflight = call
+		r.mu.Unlock()
+
+		nodes, err := r.probeNodes(ctx, force)
+
+		r.mu.Lock()
+		if err == nil {
+			r.cache = cloneNodeInfoSlice(nodes)
+			r.at = time.Now()
+		}
+		call.nodes = nodes
+		call.err = err
+		r.inflight = nil
+		close(call.done)
+		r.mu.Unlock()
+
+		if err != nil {
+			return nil, err
+		}
+		return cloneNodeInfoSlice(nodes), nil
+	}
+}
+
+func (r *tsResolver) probeNodes(ctx context.Context, force bool) ([]NodeInfo, error) {
 	st, err := r.lc.Status(ctx)
 	if err != nil {
 		return nil, err
@@ -340,7 +476,15 @@ func (r *tsResolver) Nodes(ctx context.Context) ([]NodeInfo, error) {
 		}
 		return nodes[i].Name < nodes[j].Name
 	})
-	var wg sync.WaitGroup
+
+	now := time.Now()
+	needProbe := make([]bool, len(nodes))
+
+	r.mu.Lock()
+	if r.peerCache == nil {
+		r.peerCache = map[string]cachedPeerProbe{}
+	}
+	present := make(map[string]struct{}, len(nodes))
 	for i := range nodes {
 		if nodes[i].Self {
 			info := r.srv.Info()
@@ -350,7 +494,32 @@ func (r *tsResolver) Nodes(ctx context.Context) ([]NodeInfo, error) {
 			nodes[i].Online = true
 			continue
 		}
-		if nodes[i].AgentURL == "" {
+		id := nodes[i].ID
+		present[id] = struct{}{}
+		if !nodes[i].Online || nodes[i].AgentURL == "" {
+			delete(r.peerCache, id)
+			continue
+		}
+		if !force {
+			if cached, ok := r.peerCache[id]; ok && cached.agentURL == nodes[i].AgentURL && now.Sub(cached.at) < r.peerProbeTTL(id) {
+				nodes[i].AgentOK = cached.agentOK
+				nodes[i].ReadOnly = cached.readOnly
+				nodes[i].ReadRoots = append([]string(nil), cached.readRoots...)
+				continue
+			}
+		}
+		needProbe[i] = true
+	}
+	for id := range r.peerCache {
+		if _, ok := present[id]; !ok {
+			delete(r.peerCache, id)
+		}
+	}
+	r.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for i := range nodes {
+		if !needProbe[i] {
 			continue
 		}
 		wg.Add(1)
@@ -370,10 +539,27 @@ func (r *tsResolver) Nodes(ctx context.Context) ([]NodeInfo, error) {
 		}(i)
 	}
 	wg.Wait()
-	r.mu.Lock()
-	r.cache = append([]NodeInfo(nil), nodes...)
-	r.at = time.Now()
-	r.mu.Unlock()
+
+	if ctx.Err() == nil {
+		doneAt := time.Now()
+		r.mu.Lock()
+		if r.peerCache == nil {
+			r.peerCache = map[string]cachedPeerProbe{}
+		}
+		for i := range nodes {
+			if !needProbe[i] {
+				continue
+			}
+			r.peerCache[nodes[i].ID] = cachedPeerProbe{
+				at:        doneAt,
+				agentURL:  nodes[i].AgentURL,
+				agentOK:   nodes[i].AgentOK,
+				readOnly:  nodes[i].ReadOnly,
+				readRoots: append([]string(nil), nodes[i].ReadRoots...),
+			}
+		}
+		r.mu.Unlock()
+	}
 	return nodes, nil
 }
 

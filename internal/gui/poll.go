@@ -10,6 +10,7 @@ import (
 const (
 	PollIntervalActive = time.Second
 	PollIntervalIdle   = 5 * time.Second
+	PollNodesIdle      = 13 * time.Second
 )
 
 type pollSnapshot struct {
@@ -152,6 +153,8 @@ func (s *Session) recordPollBaseline() {
 	s.pollSnapGen++
 	prevActive := s.pollActiveWork
 	s.pollActiveWork = activeWork
+	s.pollOffline = s.Offline
+	s.pollLastNodesAt = s.nowFn()
 	s.pollHasHold = hasHold
 	s.pollMu.Unlock()
 
@@ -171,6 +174,7 @@ func (s *Session) syncPollState(invalidateSnap bool) {
 	}
 	prevActive := s.pollActiveWork
 	s.pollActiveWork = activeWork
+	s.pollOffline = s.Offline
 	s.pollHasHold = hasHold
 	s.pollMu.Unlock()
 

@@ -35,10 +35,19 @@ func (c *Client) Health(ctx context.Context) error {
 }
 
 func (c *Client) Nodes(ctx context.Context) ([]NodeInfo, error) {
+	return c.fetchNodes(ctx, "/v1/nodes")
+}
+
+// RefreshNodes bypasses resolver cache to fetch live tailnet node and agent status.
+func (c *Client) RefreshNodes(ctx context.Context) ([]NodeInfo, error) {
+	return c.fetchNodes(ctx, "/v1/nodes?refresh=1")
+}
+
+func (c *Client) fetchNodes(ctx context.Context, path string) ([]NodeInfo, error) {
 	var out struct {
 		Nodes []NodeInfo `json:"nodes"`
 	}
-	if err := c.do(ctx, http.MethodGet, "/v1/nodes", nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
 		return nil, err
 	}
 	return out.Nodes, nil

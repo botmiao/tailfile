@@ -21,6 +21,11 @@ type Resolver interface {
 	DialURL(id string) (string, error)
 }
 
+// RefreshableResolver optionally bypasses node-discovery caching when an explicit refresh is requested.
+type RefreshableResolver interface {
+	RefreshNodes(ctx context.Context) ([]NodeInfo, error)
+}
+
 // Server is one node agent plus, on the localhost listener, the orchestrator.
 type Server struct {
 	name    string
@@ -58,9 +63,10 @@ type Server struct {
 	dropNode string
 	dropDir  string
 
-	trackMu      sync.Mutex
-	tracks       map[string]transferRec
-	nextTrackSeq uint64
+	trackMu            sync.Mutex
+	tracks             map[string]transferRec
+	completedTransfers map[string]Transfer
+	nextTrackSeq       uint64
 }
 
 type transferRec struct {
@@ -73,14 +79,15 @@ type transferRec struct {
 
 func newServer(name, mode, owner string, roots Roots, chunk int) *Server {
 	s := &Server{
-		name:     name,
-		mode:     mode,
-		osName:   runtime.GOOS,
-		roots:    roots,
-		uploads:  NewUploads(chunk),
-		owner:    owner,
-		tracks:   map[string]transferRec{},
-		cacheDir: os.TempDir(),
+		name:               name,
+		mode:               mode,
+		osName:             runtime.GOOS,
+		roots:              roots,
+		uploads:            NewUploads(chunk),
+		owner:              owner,
+		tracks:             map[string]transferRec{},
+		completedTransfers: map[string]Transfer{},
+		cacheDir:           os.TempDir(),
 	}
 	s.jobs = newJobs(s)
 	return s

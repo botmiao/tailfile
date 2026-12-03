@@ -259,11 +259,14 @@ type Session struct {
 	pollInFlight       bool
 	pollVisible        bool
 	pollActiveWork     bool
+	pollOffline        bool
 	pollHasHold        bool
 	pollBgStarted      bool
+	pollLastNodesAt    time.Time
 	pollNotifyCh       chan struct{}
 	idlePollInterval   time.Duration
 	activePollInterval time.Duration
+	nodesPollInterval  time.Duration
 }
 
 // NewSession constructs a live Session backed by conn (may be ConnOffline).
@@ -316,6 +319,7 @@ func NewSession(conn *agent.Conn, opts GUIOptions) *Session {
 		nowFn:               time.Now,
 		pollVisible:         true,
 		pollActiveWork:      offline,
+		pollOffline:         offline,
 		pollNotifyCh:        make(chan struct{}, 1),
 	}
 	s.initSidebarTree()
@@ -2571,7 +2575,7 @@ func (s *Session) RefreshAll() {
 	}
 	s.pollCount.Add(1)
 	s.launchAsync(func() func() {
-		nodes, nodesErr := s.Client.Nodes(s.ctx)
+		nodes, nodesErr := s.Client.RefreshNodes(s.ctx)
 		settings, _ := s.Client.Settings(s.ctx)
 		transfers, _ := s.Client.Transfers(s.ctx)
 		jobs, _ := s.Client.Jobs(s.ctx)
@@ -2626,6 +2630,13 @@ func (s *Session) PollTick(hidden bool) {
 	s.pollInFlight = true
 	startGen := s.pollSnapGen
 	prevSnap := s.pollSnap
+	wasOffline := s.pollOffline
+	wasActive := s.pollActiveWork
+	lastNodesAt := s.pollLastNodesAt
+	nodesInt := s.nodesPollInterval
+	if nodesInt <= 0 {
+		nodesInt = PollNodesIdle
+	}
 	s.pollMu.Unlock()
 
 	s.pollCount.Add(1)
@@ -2636,11 +2647,8 @@ func (s *Session) PollTick(hidden bool) {
 			s.pollMu.Unlock()
 		}()
 
-		if err := s.Client.Health(s.ctx); err != nil {
-			offlineEligible := s.Conn != nil && s.Conn.Mode != agent.ConnEmbedded && s.Conn.Mode != agent.ConnDemo
-			if !offlineEligible {
-				return nil
-			}
+		offlineEligible := s.Conn != nil && s.Conn.Mode != agent.ConnEmbedded && s.Conn.Mode != agent.ConnDemo
+		markOffline := func(err error) func() {
 			errMsg := err.Error()
 			nextSnap := pollSnapshot{
 				valid:      true,
@@ -2656,6 +2664,7 @@ func (s *Session) PollTick(hidden bool) {
 				s.pollSnap = nextSnap
 				prevActive := s.pollActiveWork
 				s.pollActiveWork = true
+				s.pollOffline = true
 				s.pollMu.Unlock()
 				if !prevActive {
 					s.notifyPoller()
@@ -2673,9 +2682,29 @@ func (s *Session) PollTick(hidden bool) {
 			}
 		}
 
-		nodes, _ := s.Client.Nodes(s.ctx)
-		transfers, _ := s.Client.Transfers(s.ctx)
-		jobs, _ := s.Client.Jobs(s.ctx)
+		if offlineEligible && wasOffline {
+			if err := s.Client.Health(s.ctx); err != nil {
+				return markOffline(err)
+			}
+		}
+
+		now := s.nowFn()
+		needNodes := wasOffline || wasActive || !prevSnap.valid || lastNodesAt.IsZero() || now.Sub(lastNodesAt) >= nodesInt
+		var (
+			nodes    []agent.NodeInfo
+			nodesErr error
+		)
+		if needNodes {
+			nodes, nodesErr = s.Client.Nodes(s.ctx)
+		}
+		transfers, transfersErr := s.Client.Transfers(s.ctx)
+		jobs, jobsErr := s.Client.Jobs(s.ctx)
+
+		if offlineEligible && ((needNodes && nodesErr != nil) || !needNodes) && transfersErr != nil && jobsErr != nil {
+			if err := s.Client.Health(s.ctx); err != nil {
+				return markOffline(err)
+			}
+		}
 
 		nextSnap := pollSnapshot{
 			valid:     true,
@@ -2695,6 +2724,9 @@ func (s *Session) PollTick(hidden bool) {
 		}
 
 		s.pollMu.Lock()
+		if needNodes && nodesErr == nil && nodes != nil {
+			s.pollLastNodesAt = now
+		}
 		unchanged := s.pollSnap.valid && s.pollSnapGen == startGen && !s.pollHasHold && samePollSnapshot(s.pollSnap, nextSnap)
 		if unchanged {
 			s.pollMu.Unlock()
@@ -2710,6 +2742,7 @@ func (s *Session) PollTick(hidden bool) {
 		prevActive := s.pollActiveWork
 		nextActive := snapHasActiveWork(nextSnap)
 		s.pollActiveWork = nextActive
+		s.pollOffline = false
 		s.pollMu.Unlock()
 		if prevActive != nextActive {
 			s.notifyPoller()

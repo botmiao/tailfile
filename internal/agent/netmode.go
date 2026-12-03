@@ -108,14 +108,14 @@ func probeSystemTailscaled(ctx context.Context) (*ipnstate.Status, *local.Client
 	// immediately, so this probe does not spawn lsof there.
 	if _, _, err := safesocket.LocalTCPPortAndToken(); err == nil {
 		lc := systemLocalClient()
-		st, err := lc.Status(pctx)
+		st, err := lc.StatusWithoutPeers(pctx)
 		if err == nil {
 			return st, lc, nil
 		}
 		last = fmt.Errorf("macOS Tailscale app LocalAPI: %w", err)
 	}
 	lc := &local.Client{UseSocketOnly: true}
-	st, err := lc.Status(pctx)
+	st, err := lc.StatusWithoutPeers(pctx)
 	if err != nil {
 		if last != nil {
 			return nil, nil, fmt.Errorf("%v; tailscaled socket: %w", last, err)
@@ -222,11 +222,12 @@ func directHTTPClient() *http.Client {
 }
 
 type systemBackend struct {
-	lc     *local.Client
-	port   int
-	poll   time.Duration
-	listen func(addrs []string) error
-	http   *http.Client
+	lc       *local.Client
+	port     int
+	poll     time.Duration
+	retryMin time.Duration
+	listen   func(addrs []string) error
+	http     *http.Client
 }
 
 func (b *systemBackend) Mode() string { return netSystem }
@@ -242,97 +243,127 @@ func (b *systemBackend) HTTP() *http.Client {
 
 func (b *systemBackend) Close() error { return nil }
 
-func (b *systemBackend) Serve(ctx context.Context, h http.Handler) error {
-	poll := b.poll
-	if poll <= 0 {
-		poll = 2 * time.Second
-	}
-	var (
-		bound []string
-		lns   []net.Listener
-		srv   *http.Server
-	)
-	stop := func() {
-		if srv != nil {
-			shut, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = srv.Shutdown(shut)
-			cancel()
-			srv = nil
-		}
-		for _, ln := range lns {
-			_ = ln.Close()
-		}
-		lns = nil
-	}
-	defer stop()
+var systemWatchRetrySteps = []time.Duration{
+	3 * time.Second,
+	7 * time.Second,
+	13 * time.Second,
+	29 * time.Second,
+}
 
-	rebind := func() error {
-		st, err := b.lc.Status(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			if isLocalAPIPermission(err) {
-				return explainLocalAPI(err)
-			}
-			log.Printf("tailfile: system tailscaled status failed (%v); will re-resolve", err)
-			stop()
-			bound = nil
+type systemBinder struct {
+	backend      *systemBackend
+	handler      http.Handler
+	bound        []string
+	lns          []net.Listener
+	srv          *http.Server
+	backendState string
+	lastLog      string
+}
+
+func (b *systemBinder) logOnce(key, format string, args ...any) {
+	if b.lastLog == key {
+		return
+	}
+	b.lastLog = key
+	log.Printf(format, args...)
+}
+
+func (b *systemBinder) stop() {
+	if b.srv != nil {
+		shut, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = b.srv.Shutdown(shut)
+		cancel()
+		b.srv = nil
+	}
+	for _, ln := range b.lns {
+		_ = ln.Close()
+	}
+	b.lns = nil
+}
+
+func (b *systemBinder) rebind(ctx context.Context) error {
+	st, err := b.backend.lc.StatusWithoutPeers(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
 			return nil
 		}
-		if st.BackendState != ipn.Running.String() {
-			log.Printf("tailfile: tailscaled state is %s; unbinding until it is Running", st.BackendState)
-			stop()
-			bound = nil
-			return nil
+		if isLocalAPIPermission(err) {
+			return explainLocalAPI(err)
 		}
-		ips, err := selfTailscaleIPs(st)
-		if err != nil {
-			log.Printf("tailfile: %v; will re-resolve", err)
-			stop()
-			bound = nil
-			return nil
-		}
-		addrs, err := tailListenAddrs(ips, b.port)
-		if err != nil {
-			return err
-		}
-		if sameStrings(bound, addrs) && (srv != nil || (b.listen != nil && len(bound) > 0)) {
-			return nil
-		}
-		stop()
-		if b.listen != nil {
-			if err := b.listen(addrs); err != nil {
-				return err
-			}
-		} else {
-			opened, err := listenAll(addrs)
-			if err != nil {
-				// The address can be missing for a moment while tailscaled
-				// restarts or moves the node's IP. Keep the GUI up and try again.
-				log.Printf("tailfile: %v; will re-resolve", err)
-				bound = nil
-				return nil
-			}
-			lns = opened
-			srv = &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
-			for _, ln := range lns {
-				go func(ln net.Listener) {
-					err := srv.Serve(ln)
-					if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-						log.Printf("tailfile tailnet http: %v", err)
-					}
-				}(ln)
-			}
-		}
-		bound = append([]string(nil), addrs...)
-		log.Printf("tailfile: system mode listening on %s", strings.Join(addrs, ", "))
+		b.backendState = ""
+		b.logOnce("status:"+err.Error(), "tailfile: system tailscaled status failed (%v); will re-resolve", err)
+		b.stop()
+		b.bound = nil
 		return nil
 	}
-
-	if err := rebind(); err != nil {
+	b.backendState = st.BackendState
+	if st.BackendState != ipn.Running.String() {
+		b.logOnce("state:"+st.BackendState, "tailfile: tailscaled state is %s; unbinding until it is Running", st.BackendState)
+		b.stop()
+		b.bound = nil
+		return nil
+	}
+	ips, err := selfTailscaleIPs(st)
+	if err != nil {
+		b.logOnce("ips:"+err.Error(), "tailfile: %v; will re-resolve", err)
+		b.stop()
+		b.bound = nil
+		return nil
+	}
+	addrs, err := tailListenAddrs(ips, b.backend.port)
+	if err != nil {
 		return err
 	}
+	if sameStrings(b.bound, addrs) && (b.srv != nil || (b.backend.listen != nil && len(b.bound) > 0)) {
+		b.lastLog = ""
+		return nil
+	}
+	b.stop()
+	if b.backend.listen != nil {
+		if err := b.backend.listen(addrs); err != nil {
+			return err
+		}
+	} else {
+		opened, err := listenAll(addrs)
+		if err != nil {
+			// The address can be missing for a moment while tailscaled
+			// restarts or moves the node's IP. Keep the GUI up and try again.
+			b.logOnce("listen:"+err.Error(), "tailfile: %v; will re-resolve", err)
+			b.bound = nil
+			return nil
+		}
+		b.lns = opened
+		b.srv = &http.Server{Handler: b.handler, ReadHeaderTimeout: 10 * time.Second}
+		srv := b.srv
+		for _, ln := range b.lns {
+			go func(ln net.Listener) {
+				err := srv.Serve(ln)
+				if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+					log.Printf("tailfile tailnet http: %v", err)
+				}
+			}(ln)
+		}
+	}
+	b.bound = append([]string(nil), addrs...)
+	b.lastLog = ""
+	log.Printf("tailfile: system mode listening on %s", strings.Join(addrs, ", "))
+	return nil
+}
+
+func (b *systemBackend) Serve(ctx context.Context, h http.Handler) error {
+	binder := &systemBinder{backend: b, handler: h}
+	defer binder.stop()
+
+	if err := binder.rebind(ctx); err != nil {
+		return err
+	}
+	if b.poll > 0 {
+		return b.servePoll(ctx, binder, b.poll)
+	}
+	return b.serveWatch(ctx, binder)
+}
+
+func (b *systemBackend) servePoll(ctx context.Context, binder *systemBinder, poll time.Duration) error {
 	tick := time.NewTicker(poll)
 	defer tick.Stop()
 	for {
@@ -340,8 +371,103 @@ func (b *systemBackend) Serve(ctx context.Context, h http.Handler) error {
 		case <-ctx.Done():
 			return nil
 		case <-tick.C:
-			if err := rebind(); err != nil {
+			if err := binder.rebind(ctx); err != nil {
 				return err
+			}
+		}
+	}
+}
+
+// serveWatch subscribes to tailscaled's IPN bus so steady-state Running does
+// zero periodic LocalAPI polling, falling back to backoff polling only when
+// WatchIPNBus is unavailable or disconnects.
+func (b *systemBackend) serveWatch(ctx context.Context, binder *systemBinder) error {
+	step := 0
+	for ctx.Err() == nil {
+		started := time.Now()
+		seeded, err := b.watchOnce(ctx, binder)
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		firstDelay := systemWatchRetrySteps[0]
+		if b.retryMin > 0 {
+			firstDelay = b.retryMin
+		}
+		if seeded {
+			if err := binder.rebind(ctx); err != nil {
+				return err
+			}
+			if time.Since(started) >= firstDelay {
+				step = 0
+			}
+		}
+		retry := b.watchRetryDelay(step)
+		timer := time.NewTimer(retry)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+		if !seeded {
+			if err := binder.rebind(ctx); err != nil {
+				return err
+			}
+		}
+		if step+1 < len(systemWatchRetrySteps) {
+			step++
+		}
+	}
+	return nil
+}
+
+func (b *systemBackend) watchRetryDelay(step int) time.Duration {
+	if b.retryMin > 0 {
+		scale := 1 << min(step, 3)
+		return b.retryMin * time.Duration(scale)
+	}
+	if step < 0 {
+		step = 0
+	}
+	if step >= len(systemWatchRetrySteps) {
+		step = len(systemWatchRetrySteps) - 1
+	}
+	return systemWatchRetrySteps[step]
+}
+
+func (b *systemBackend) watchOnce(ctx context.Context, binder *systemBinder) (bool, error) {
+	watcher, err := b.lc.WatchIPNBus(ctx, ipn.NotifyInitialState)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, nil
+		}
+		if isLocalAPIPermission(err) {
+			return false, explainLocalAPI(err)
+		}
+		return false, nil
+	}
+	stopWatch := context.AfterFunc(ctx, func() { _ = watcher.Close() })
+	defer func() {
+		stopWatch()
+		_ = watcher.Close()
+	}()
+
+	seeded := false
+	for {
+		n, nextErr := watcher.Next()
+		if nextErr != nil {
+			return seeded, nil
+		}
+		needRebind := n.SelfChange != nil || n.LoginFinished != nil || (n.State != nil && n.State.String() != binder.backendState)
+		if !seeded {
+			seeded = true
+		}
+		if needRebind {
+			if err := binder.rebind(ctx); err != nil {
+				return true, err
 			}
 		}
 	}

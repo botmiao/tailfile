@@ -492,7 +492,19 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"nodes": []NodeInfo{}})
 		return
 	}
-	nodes, err := s.resolver.Nodes(r.Context())
+	var (
+		nodes []NodeInfo
+		err   error
+	)
+	if r.URL.Query().Get("refresh") == "1" {
+		if rr, ok := s.resolver.(RefreshableResolver); ok {
+			nodes, err = rr.RefreshNodes(r.Context())
+		} else {
+			nodes, err = s.resolver.Nodes(r.Context())
+		}
+	} else {
+		nodes, err = s.resolver.Nodes(r.Context())
+	}
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -595,6 +607,7 @@ func (s *Server) handleTransferDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	s.trackMu.Lock()
 	delete(s.tracks, id)
+	delete(s.completedTransfers, id)
 	s.trackMu.Unlock()
 	s.saveTracks()
 	writeJSON(w, http.StatusOK, map[string]any{"removed": true})
@@ -616,6 +629,7 @@ func (s *Server) handleTransferClear(w http.ResponseWriter, r *http.Request) {
 		s.trackMu.Lock()
 		for _, id := range removeIDs {
 			delete(s.tracks, id)
+			delete(s.completedTransfers, id)
 		}
 		s.trackMu.Unlock()
 		s.saveTracks()
@@ -710,7 +724,44 @@ func (s *Server) startTransfer(ctx context.Context, req TransferRequest) (Transf
 	}, nil
 }
 
+func cloneTransfer(tr Transfer) Transfer {
+	if len(tr.Job.Sources) > 0 {
+		tr.Job.Sources = append([]string(nil), tr.Job.Sources...)
+	}
+	if len(tr.Job.DonePaths) > 0 {
+		tr.Job.DonePaths = append([]string(nil), tr.Job.DonePaths...)
+	}
+	if len(tr.Job.Stamps) > 0 {
+		tr.Job.Stamps = append([]SourceStamp(nil), tr.Job.Stamps...)
+	}
+	if len(tr.Job.ReadRoots) > 0 {
+		tr.Job.ReadRoots = append([]string(nil), tr.Job.ReadRoots...)
+	}
+	if len(tr.Job.WriteRoots) > 0 {
+		tr.Job.WriteRoots = append([]string(nil), tr.Job.WriteRoots...)
+	}
+	if tr.Job.Conflict != nil {
+		cp := *tr.Job.Conflict
+		tr.Job.Conflict = &cp
+	}
+	if len(tr.Job.ConflictChoices) > 0 {
+		m := make(map[string]string, len(tr.Job.ConflictChoices))
+		for k, v := range tr.Job.ConflictChoices {
+			m[k] = v
+		}
+		tr.Job.ConflictChoices = m
+	}
+	return tr
+}
+
 func (s *Server) transferView(ctx context.Context, rec transferRec) (Transfer, error) {
+	s.trackMu.Lock()
+	if cached, ok := s.completedTransfers[rec.ID]; ok {
+		s.trackMu.Unlock()
+		return cloneTransfer(cached), nil
+	}
+	s.trackMu.Unlock()
+
 	api, err := s.resolver.API(ctx, rec.Runner)
 	if err != nil {
 		return Transfer{}, err
@@ -719,15 +770,26 @@ func (s *Server) transferView(ctx context.Context, rec transferRec) (Transfer, e
 	if err != nil {
 		return Transfer{}, err
 	}
-	return Transfer{
+	tr := Transfer{
 		ID: rec.ID, Mode: rec.Req.Mode, FromNode: rec.Req.FromNode, FromPath: rec.Req.FromPath,
 		ToNode: rec.Req.ToNode, ToPath: rec.Req.ToPath, RunnerNode: rec.Runner, Job: job,
-	}, nil
+	}
+	if job.Status == jobCompleted {
+		s.trackMu.Lock()
+		if _, exists := s.tracks[rec.ID]; exists && s.completedTransfers != nil {
+			s.completedTransfers[rec.ID] = cloneTransfer(tr)
+		}
+		s.trackMu.Unlock()
+	}
+	return tr, nil
 }
 
 func (s *Server) transferAct(ctx context.Context, id string, cancel bool) (Transfer, error) {
 	s.trackMu.Lock()
 	rec, ok := s.tracks[id]
+	if ok {
+		delete(s.completedTransfers, id)
+	}
 	s.trackMu.Unlock()
 	if !ok {
 		return Transfer{}, statusErr(404, "transfer not found")
@@ -754,6 +816,9 @@ func (s *Server) transferAct(ctx context.Context, id string, cancel bool) (Trans
 func (s *Server) answerTransferConflict(ctx context.Context, id, action string, applyToRest bool) (Transfer, error) {
 	s.trackMu.Lock()
 	rec, ok := s.tracks[id]
+	if ok {
+		delete(s.completedTransfers, id)
+	}
 	s.trackMu.Unlock()
 	if !ok {
 		return Transfer{}, statusErr(404, "transfer not found")
