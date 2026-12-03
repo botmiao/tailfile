@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -65,8 +66,23 @@ func TestNetDefaultAndAutoNeverFallBackToTsnet(t *testing.T) {
 		t.Fatal("explicit tsnet mode must not probe tailscaled")
 		return nil, nil, nil
 	})
-	if err != nil || choice.Mode != netTsnet {
-		t.Fatalf("%+v %v", choice, err)
+	if tsnetBuiltIn {
+		if err != nil || choice.Mode != netTsnet {
+			t.Fatalf("%+v %v", choice, err)
+		}
+	} else {
+		if !errors.Is(err, ErrTsnetUnsupported) {
+			t.Fatalf("got choice=%+v err=%v, want ErrTsnetUnsupported", choice, err)
+		}
+	}
+}
+
+func TestStartTsnetRespectsBuildTag(t *testing.T) {
+	if tsnetBuiltIn {
+		t.Skip("tsnet tag enabled")
+	}
+	if _, err := startTsnet(Config{}); !errors.Is(err, ErrTsnetUnsupported) {
+		t.Fatalf("got err=%v, want ErrTsnetUnsupported", err)
 	}
 }
 

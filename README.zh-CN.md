@@ -72,7 +72,7 @@ curl -fsSL https://github.com/botmiao/tailfile/releases/latest/download/install.
 - **Tailnet 点对点传输**：节点间直接复制文件，支持分块断点续传（`.tailfile-partial`）、SHA-256 完整性校验，以及不可误关的冲突处理弹窗（覆盖 / 跳过 / 取消，支持「对后续冲突应用相同操作」）。
 - **根目录沙箱与边界防护**：所有读写严格限制在 `--read` / `--write` 根目录及 Tailscale ACL `tailfile.dev/cap/files` 授权范围内，请求时实时解析符号链接并拒绝越界路径，`:8644` 拒绝浏览器 CORS/Fetch 请求头（`Origin`、`Sec-Fetch-*`）及非 Tailnet `Host` 头。
 - **原生桌面交互与密度调节**：
-  - 支持浅色 / 深色 / 跟随系统主题，以及「自动 / 紧凑 / 标准 / 宽松」四档布局密度设置（保存在 `<StateDir>/ui.json`）。
+  - 支持浅色 / 深色 / 跟随系统主题、「自动 / 紧凑 / 标准 / 宽松」四档布局密度设置，以及桌面端渲染模式切换（GPU 加速 / 软件渲染低内存模式，保存在 `<StateDir>/ui.json`）。
   - 支持多标签页（`Ctrl/Cmd+T` 新建设备选择页、`Ctrl/Cmd+W` 或中键关闭、`Ctrl/Cmd+Shift+T` 恢复关闭页、侧边栏中键或右键在新标签页打开）、可收起侧边栏与懒加载目录树（`ui.Outline`，支持单根展平与自动定位）、面包屑导航、列表/图标视图、桌面端空白拖拽框选、图片/文本/PDF 预览、内置 UTF-8 文本编辑器（`Ctrl/Cmd+S`、`Ctrl/Cmd+F`、保留 LF/CRLF、只读节点全文查看）以及系统文件拖入/拖出。
   - **5 节点离线演示（`tailfile --demo`）**：内置隔离演示集群，包含 `alpha`（macOS，可写）、`beta`（Windows，可写）、`gamma`（Linux，只读）、`pixel`（Android，只读）和 `phone`（iOS，只读）。
 
@@ -120,7 +120,7 @@ tailfile agent --read /srv/share --write /srv/drop
 
 - `--read <paths>` / `--write <paths>`：逗号分隔的可读/可写共享目录列表（默认读写 `~/Tailfile`）
 - `--read-only`：禁用写入（即使用默认 `~/Tailfile` 也保持只读）
-- `--net <system\|tsnet>`：使用本机已登录的 `tailscaled`（默认 `system`）；`--net tsnet`（配合 `--authkey` / `--ephemeral`）为 CLI 实验特性
+- `--net <system\|tsnet>`：使用本机已登录的 `tailscaled`（默认 `system`）；`--net tsnet`（配合 `--authkey` / `--ephemeral`）为实验特性，默认二进制未编入，需使用 `-tags tsnet` 自行编译启用
 - `--hostname <name>`、`--state <dir>`、`--port <8644>`、`--local <127.0.0.1:8645>`（`--local` 默认关闭）
 - `--authkey <key>`（或环境变量 `TS_AUTHKEY`）、`--owner <login>`（或 `TAILFILE_OWNER`）
 - `--agent <url>`（或 `TAILFILE_AGENT`）、`--attach-only`、`--token-file <path>`：外挂连接独立运行中的本地 `tailfile agent`

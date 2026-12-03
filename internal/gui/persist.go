@@ -42,6 +42,14 @@ const (
 	CloseActionQuit CloseActionPref = "quit"
 )
 
+// RenderModePref selects GPU-accelerated or low-memory software rendering.
+type RenderModePref string
+
+const (
+	RenderModeGPU      RenderModePref = "gpu"
+	RenderModeSoftware RenderModePref = "software"
+)
+
 const (
 	DefaultSidebarWidth float32 = 262
 	MinSidebarWidth     float32 = 180
@@ -95,6 +103,7 @@ type UiPersist struct {
 	SidebarWidth        float32         `json:"sidebarWidth,omitempty"`
 	DetailsWidth        float32         `json:"detailsWidth,omitempty"`
 	CloseAction         CloseActionPref `json:"closeAction,omitempty"`
+	RenderMode          RenderModePref  `json:"renderMode,omitempty"`
 	SyncSidebarTree     bool            `json:"syncSidebarTree,omitempty"`
 	AutoEnterSingleRoot *bool           `json:"autoEnterSingleRoot,omitempty"`
 	Tabs                []SavedTab      `json:"tabs"`
@@ -122,6 +131,7 @@ func defaultPersist() UiPersist {
 		SidebarWidth:        DefaultSidebarWidth,
 		DetailsWidth:        DefaultDetailsWidth,
 		CloseAction:         CloseActionAsk,
+		RenderMode:          RenderModeGPU,
 		SyncSidebarTree:     false,
 		AutoEnterSingleRoot: boolPtr(true),
 		SortKey:             SortName,
@@ -135,6 +145,26 @@ func sanitizeCloseAction(pref CloseActionPref) CloseActionPref {
 		return pref
 	default:
 		return CloseActionAsk
+	}
+}
+
+func sanitizeRenderMode(pref RenderModePref) RenderModePref {
+	switch pref {
+	case RenderModeGPU, RenderModeSoftware:
+		return pref
+	default:
+		return RenderModeGPU
+	}
+}
+
+func applyRenderModeEnv(pref RenderModePref, externalOverride bool) {
+	if externalOverride {
+		return
+	}
+	if sanitizeRenderMode(pref) == RenderModeSoftware {
+		_ = os.Setenv("MYGO_GPU", "0")
+	} else {
+		_ = os.Unsetenv("MYGO_GPU")
 	}
 }
 
@@ -158,6 +188,7 @@ func (p *UiPersist) sanitize() {
 	p.SidebarWidth = ClampSidebarWidth(p.SidebarWidth)
 	p.DetailsWidth = ClampDetailsWidth(p.DetailsWidth)
 	p.CloseAction = sanitizeCloseAction(p.CloseAction)
+	p.RenderMode = sanitizeRenderMode(p.RenderMode)
 	if p.ActiveTab < 0 {
 		p.ActiveTab = 0
 	}

@@ -3,9 +3,11 @@ package gui
 import (
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -15,7 +17,7 @@ import (
 	"tailfile.local/internal/agent"
 )
 
-func setupDesktopTray(win *mygo.Window, showMain func()) bool {
+func setupDesktopTray(showMain func()) bool {
 	if runtime.GOOS == "ios" || runtime.GOOS == "android" {
 		return false
 	}
@@ -47,6 +49,227 @@ func setupDesktopTray(win *mygo.Window, showMain func()) bool {
 		})
 	}
 	return true
+}
+
+type desktopWindowHost struct {
+	sess           *Session
+	singleInstance bool
+	trayActive     bool
+	externalGPUEnv bool
+	reclaimDelay   time.Duration
+	reclaimFn      func()
+	quitFn         func()
+
+	mu                 sync.Mutex
+	win                *mygo.Window
+	openedOnce         bool
+	quitting           bool
+	wantQuitAfterClose bool
+	reclaimTimer       *time.Timer
+}
+
+func newDesktopWindowHost(sess *Session, singleInstance, externalGPUEnv bool) *desktopWindowHost {
+	return &desktopWindowHost{
+		sess:           sess,
+		singleInstance: singleInstance,
+		externalGPUEnv: externalGPUEnv,
+		reclaimDelay:   300 * time.Millisecond,
+		reclaimFn:      reclaimBackgroundMemory,
+		quitFn:         func() { go func() { mygo.App.Quit() }() },
+	}
+}
+
+func (h *desktopWindowHost) wake() {
+	h.mu.Lock()
+	w := h.win
+	h.mu.Unlock()
+	if w != nil {
+		w.Update(func() {
+			h.sess.DrainPending()
+		})
+	}
+}
+
+func (h *desktopWindowHost) setQuitting(q bool) {
+	h.mu.Lock()
+	h.quitting = q
+	if q {
+		h.cancelPendingReclaimLocked()
+	}
+	h.mu.Unlock()
+}
+
+func (h *desktopWindowHost) isQuitting() bool {
+	h.mu.Lock()
+	q := h.quitting
+	h.mu.Unlock()
+	return q
+}
+
+func (h *desktopWindowHost) cancelPendingReclaimLocked() {
+	if h.reclaimTimer != nil {
+		h.reclaimTimer.Stop()
+		h.reclaimTimer = nil
+	}
+}
+
+func (h *desktopWindowHost) handleWindowClose(w *mygo.Window, preventDefault func()) {
+	switch DecideWindowClose(h.trayActive, h.isQuitting(), h.sess.CloseAction) {
+	case CloseHideToTray:
+		// Let mygo destroy the window on close-to-tray so D3D11 devices and GPU threads are freed.
+		h.mu.Lock()
+		h.wantQuitAfterClose = false
+		h.mu.Unlock()
+	case ClosePromptUser:
+		if preventDefault != nil {
+			preventDefault()
+		}
+		h.sess.OpenClosePrompt()
+		if w != nil {
+			w.Update(func() {})
+		}
+	case CloseAllowQuit:
+		h.mu.Lock()
+		if !h.quitting {
+			h.wantQuitAfterClose = true
+		}
+		h.mu.Unlock()
+	}
+}
+
+func (h *desktopWindowHost) onWindowClosed(closedWin *mygo.Window) {
+	h.mu.Lock()
+	if h.win == closedWin {
+		h.win = nil
+	}
+	shouldReclaim := h.trayActive && !h.quitting && !h.wantQuitAfterClose
+	h.cancelPendingReclaimLocked()
+	if shouldReclaim {
+		delay := h.reclaimDelay
+		if delay <= 0 {
+			delay = 300 * time.Millisecond
+		}
+		var t *time.Timer
+		t = time.AfterFunc(delay, func() {
+			h.runReclaimIfHidden(t)
+		})
+		h.reclaimTimer = t
+	}
+	h.mu.Unlock()
+	h.sess.SetWindowVisible(false)
+}
+
+func (h *desktopWindowHost) onWindowAllClosed() {
+	h.mu.Lock()
+	quit := h.wantQuitAfterClose && !h.quitting
+	h.mu.Unlock()
+	if quit && h.quitFn != nil {
+		h.quitFn()
+	}
+}
+
+func (h *desktopWindowHost) runReclaimIfHidden(t *time.Timer) {
+	h.mu.Lock()
+	idle := h.win == nil && !h.quitting && !h.wantQuitAfterClose && h.reclaimTimer == t
+	if h.reclaimTimer == t {
+		h.reclaimTimer = nil
+	}
+	fn := h.reclaimFn
+	h.mu.Unlock()
+	if idle && fn != nil {
+		fn()
+	}
+}
+
+func (h *desktopWindowHost) hideToTray() {
+	h.mu.Lock()
+	w := h.win
+	tray := h.trayActive
+	if tray {
+		h.wantQuitAfterClose = false
+	}
+	h.mu.Unlock()
+	if w == nil {
+		return
+	}
+	if tray {
+		// Defer Destroy off the current Run/View frame so mygo finishes presenting before teardown.
+		go func() { w.Destroy() }()
+		return
+	}
+	w.Hide()
+	h.sess.SetWindowVisible(false)
+}
+
+func (h *desktopWindowHost) showOrCreateWindow() {
+	h.mu.Lock()
+	h.cancelPendingReclaimLocked()
+	w := h.win
+	h.mu.Unlock()
+	if w != nil {
+		w.Show()
+		w.Focus()
+		h.sess.SetWindowVisible(true)
+		return
+	}
+	h.createWindow()
+}
+
+func (h *desktopWindowHost) createWindow() {
+	h.sess.DrainPending()
+	applyRenderModeEnv(h.sess.RenderMode, h.externalGPUEnv)
+	applyAppThemeSource(h.sess.Theme)
+	titleBarStyle := mygo.TitleBarHidden
+	if runtime.GOOS == "ios" || runtime.GOOS == "android" {
+		titleBarStyle = mygo.TitleBarDefault
+	}
+	win := mygo.NewWindow(mygo.WindowOptions{
+		Title:           "Tailfile",
+		Width:           1220,
+		Height:          780,
+		MinWidth:        680,
+		MinHeight:       480,
+		StateKey:        "main",
+		TitleBarStyle:   titleBarStyle,
+		BackgroundColor: "light-dark(#e8ebf0, #121419)",
+		Content:         ui.View(h.sess.View),
+	})
+	if len(AppIconPNG) > 0 {
+		if runtime.GOOS == "darwin" {
+			_ = mygo.App.Dock.SetIcon(AppIconPNG)
+		} else if runtime.GOOS != "ios" && runtime.GOOS != "android" {
+			_ = win.SetIcon(AppIconPNG)
+		}
+	}
+
+	h.mu.Lock()
+	h.cancelPendingReclaimLocked()
+	h.win = win
+	reopened := h.openedOnce
+	h.openedOnce = true
+	h.wantQuitAfterClose = false
+	h.mu.Unlock()
+	if h.sess.HasPending() {
+		h.wake()
+	}
+
+	win.OnMinimize(func() { h.sess.SetWindowVisible(false) })
+	win.OnHide(func() { h.sess.SetWindowVisible(false) })
+	win.OnShow(func() { h.sess.SetWindowVisible(true) })
+	win.OnRestore(func() { h.sess.SetWindowVisible(true) })
+	win.OnClosed(func() { h.onWindowClosed(win) })
+	if h.trayActive {
+		win.OnClose(func(e *mygo.CloseEvent) {
+			h.handleWindowClose(win, e.PreventDefault)
+		})
+	}
+
+	h.sess.SetWindowVisible(true)
+	if reopened {
+		h.sess.RefreshAll()
+		win.Show()
+		win.Focus()
+	}
 }
 
 type marqueeState struct {
@@ -96,75 +319,61 @@ type viewLocalState struct {
 	tabMiddleDownID     uint64
 }
 
+// AcquireSingleInstance names the desktop application and claims its single-instance lock.
+func AcquireSingleInstance() bool {
+	mygo.App.SetName("Tailfile")
+	if runtime.GOOS == "ios" || runtime.GOOS == "android" {
+		return true
+	}
+	return mygo.App.RequestSingleInstanceLock()
+}
+
 // Run launches the Tailfile desktop or mobile UI window and runs mygo.App.
 func Run(conn *agent.Conn, opts GUIOptions, singleInstance bool) int {
-	if singleInstance && runtime.GOOS != "ios" && runtime.GOOS != "android" {
-		if !mygo.App.RequestSingleInstanceLock() {
+	if singleInstance {
+		if !AcquireSingleInstance() {
 			return 0
 		}
+	} else {
+		mygo.App.SetName("Tailfile")
 	}
 
-	mygo.App.SetName("Tailfile")
+	_, externalGPUEnv := os.LookupEnv("MYGO_GPU")
 	sess := NewSession(conn, opts)
+	sess.RenderModeEnvOverride = externalGPUEnv
+	applyRenderModeEnv(sess.RenderMode, externalGPUEnv)
+	sess.onRenderModeChange = func(mode RenderModePref) {
+		applyRenderModeEnv(mode, externalGPUEnv)
+	}
 	sess.onThemeChange = applyAppThemeSource
 	defer sess.Close()
 
+	host := newDesktopWindowHost(sess, singleInstance, externalGPUEnv)
+	sess.SetWake(host.wake)
+	sess.onHideWindow = host.hideToTray
+	sess.onQuitApp = func() { mygo.App.Quit() }
+
 	mygo.App.WhenReady(func() {
-		applyAppThemeSource(sess.Theme)
-		titleBarStyle := mygo.TitleBarHidden
-		if runtime.GOOS == "ios" || runtime.GOOS == "android" {
-			titleBarStyle = mygo.TitleBarDefault
-		}
-		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:           "Tailfile",
-			Width:           1220,
-			Height:          780,
-			MinWidth:        680,
-			MinHeight:       480,
-			StateKey:        "main",
-			TitleBarStyle:   titleBarStyle,
-			BackgroundColor: "light-dark(#e8ebf0, #121419)",
-			Content:         ui.View(sess.View),
-		})
-		if len(AppIconPNG) > 0 {
-			if runtime.GOOS == "darwin" {
-				_ = mygo.App.Dock.SetIcon(AppIconPNG)
-			} else if runtime.GOOS != "ios" && runtime.GOOS != "android" {
-				_ = win.SetIcon(AppIconPNG)
-			}
-		}
-		sess.SetWake(func() {
-			win.Update(func() {
-				sess.DrainPending()
-			})
-		})
-		showMain := func() {
-			win.Show()
-			win.Focus()
-		}
-		sess.onHideWindow = func() { win.Hide() }
-		sess.onQuitApp = func() { mygo.App.Quit() }
-		mygo.App.OnSecondInstance(func([]string, string) {
-			showMain()
-		})
 		if singleInstance {
-			quitting := false
-			mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { quitting = true })
-			trayActive := setupDesktopTray(win, showMain)
-			if trayActive {
-				win.OnClose(func(e *mygo.CloseEvent) {
-					switch DecideWindowClose(trayActive, quitting, sess.CloseAction) {
-					case CloseHideToTray:
-						e.PreventDefault()
-						win.Hide()
-					case ClosePromptUser:
-						e.PreventDefault()
-						sess.OpenClosePrompt()
-						win.Update(func() {})
-					}
-				})
+			mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { host.setQuitting(true) })
+			mygo.App.OnQuitCanceled(func() { host.setQuitting(false) })
+			host.trayActive = setupDesktopTray(host.showOrCreateWindow)
+			if host.trayActive {
+				mygo.App.OnWindowAllClosed(host.onWindowAllClosed)
+				if runtime.GOOS == "darwin" {
+					mygo.App.OnActivate(func(hasVisible bool) {
+						if !hasVisible {
+							host.showOrCreateWindow()
+						}
+					})
+				}
 			}
 		}
+		mygo.App.OnSecondInstance(func([]string, string) {
+			host.showOrCreateWindow()
+		})
+		host.createWindow()
+		sess.StartBackgroundPoller(true)
 	})
 
 	mygo.App.Run()
@@ -199,16 +408,18 @@ func (s *Session) View(c *ui.Context) {
 		return viewLocalState{}
 	})
 
-	// 1s polling ONLY while window is visible and client is attached/embedded.
-	if !c.WindowHidden() && s.Client != nil {
+	// Headless ui.Tester drives polling via View timers; live windows use StartBackgroundPoller
+	// so idle frames do not schedule c.After redraws and block mygo's 2s frameIdle reclamation.
+	if !s.bgPollerStarted() && !c.WindowHidden() && s.Client != nil {
+		interval := s.PollInterval()
 		if s.lastPollAt.IsZero() {
 			s.lastPollAt = c.Now()
 		}
-		if c.Now().Sub(s.lastPollAt) >= time.Second {
+		if c.Now().Sub(s.lastPollAt) >= interval {
 			s.lastPollAt = c.Now()
 			s.PollTick(false)
 		}
-		c.After(time.Second)
+		c.After(interval)
 	}
 
 	s.handleShortcuts(c, loc)
@@ -1735,6 +1946,37 @@ func (s *Session) renderModals(c *ui.Context, pal Palette, metrics LayoutMetrics
 								s.SetCloseAction(opt.pref)
 							}
 						}
+					})
+
+					ui.Row(c).Gap(8).AlignItems(ui.Start).Children(func() {
+						ui.Text(c, "渲染模式").Width(90).Padding(4, 0, 0, 0).FontSize(12).TextColor(pal.MutedFg).Shrink(0)
+						ui.Column(c).Grow(1).Gap(4).Children(func() {
+							ui.Row(c).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+								for _, opt := range []struct {
+									pref  RenderModePref
+									label string
+								}{
+									{RenderModeGPU, "GPU 加速"},
+									{RenderModeSoftware, "软件渲染 (低内存)"},
+								} {
+									b := ui.Button(c.Key("render-"+string(opt.pref)), opt.label).FontSize(12).Padding(4, 10)
+									if s.RenderMode == opt.pref {
+										b.Background(pal.Primary).TextColor(pal.PrimaryFg)
+									}
+									if b.Clicked() {
+										s.SetRenderMode(opt.pref)
+									}
+								}
+							})
+							switch {
+							case s.RenderModeEnvOverride:
+								ui.Text(c, "当前已由环境变量 MYGO_GPU 覆盖").FontSize(11).TextColor(pal.MutedFg)
+							case s.RenderMode != s.StartupRenderMode:
+								ui.Text(c, "切换后将在托盘重开窗口或重启应用后生效（完全释放显卡驱动需重启）").FontSize(11).TextColor(pal.MutedFg)
+							case s.RenderMode == RenderModeSoftware:
+								ui.Text(c, "已启用软件渲染，可显著降低空闲内存与显卡驱动占用").FontSize(11).TextColor(pal.MutedFg)
+							}
+						})
 					})
 				}
 

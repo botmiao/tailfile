@@ -162,21 +162,24 @@ type Session struct {
 	ClosedTabs []SavedTab
 	nextTabID  uint64
 
-	ViewMode            ViewMode
-	SortKey             SortCol
-	SortAsc             bool
-	DetailsOpen         bool
-	SidebarCollapsed    bool
-	SidebarWidth        float32
-	DetailsWidth        float32
-	CloseAction         CloseActionPref
-	CloseRemember       bool
-	Theme               ThemePref
-	Density             DensityPref
-	SyncSidebarTree     bool
-	AutoEnterSingleRoot bool
-	Tree                SidebarTree
-	initialNodeBound    bool
+	ViewMode              ViewMode
+	SortKey               SortCol
+	SortAsc               bool
+	DetailsOpen           bool
+	SidebarCollapsed      bool
+	SidebarWidth          float32
+	DetailsWidth          float32
+	CloseAction           CloseActionPref
+	CloseRemember         bool
+	RenderMode            RenderModePref
+	StartupRenderMode     RenderModePref
+	RenderModeEnvOverride bool
+	Theme                 ThemePref
+	Density               DensityPref
+	SyncSidebarTree       bool
+	AutoEnterSingleRoot   bool
+	Tree                  SidebarTree
+	initialNodeBound      bool
 
 	Filter           string
 	Clipboard        *ClipItem
@@ -213,18 +216,32 @@ type Session struct {
 	transfersExpanded bool
 
 	// UI thread mailbox for background HTTP results.
-	ctx           context.Context
-	cancel        context.CancelFunc
-	inboxMu       sync.Mutex
-	inbox         []func()
-	wakeFn        func()
-	onThemeChange func(ThemePref)
-	onHideWindow  func()
-	onQuitApp     func()
-	pendingOps    atomic.Int64
-	nowFn         func() time.Time
-	pollCount     atomic.Int64
-	skipPersist   bool
+	ctx                context.Context
+	cancel             context.CancelFunc
+	inboxMu            sync.Mutex
+	inbox              []func()
+	wakeFn             func()
+	onThemeChange      func(ThemePref)
+	onRenderModeChange func(RenderModePref)
+	onHideWindow       func()
+	onQuitApp          func()
+	pendingOps         atomic.Int64
+	nowFn              func() time.Time
+	pollCount          atomic.Int64
+	skipPersist        bool
+
+	// Adaptive polling & change detection state.
+	pollMu             sync.Mutex
+	pollSnap           pollSnapshot
+	pollSnapGen        uint64
+	pollInFlight       bool
+	pollVisible        bool
+	pollActiveWork     bool
+	pollHasHold        bool
+	pollBgStarted      bool
+	pollNotifyCh       chan struct{}
+	idlePollInterval   time.Duration
+	activePollInterval time.Duration
 }
 
 // NewSession constructs a live Session backed by conn (may be ConnOffline).
@@ -266,6 +283,8 @@ func NewSession(conn *agent.Conn, opts GUIOptions) *Session {
 		SidebarWidth:        p.SidebarWidth,
 		DetailsWidth:        p.DetailsWidth,
 		CloseAction:         p.CloseAction,
+		RenderMode:          p.RenderMode,
+		StartupRenderMode:   p.RenderMode,
 		Theme:               p.Theme,
 		Density:             p.Density,
 		SyncSidebarTree:     p.SyncSidebarTree,
@@ -273,6 +292,9 @@ func NewSession(conn *agent.Conn, opts GUIOptions) *Session {
 		ctx:                 ctx,
 		cancel:              cancel,
 		nowFn:               time.Now,
+		pollVisible:         true,
+		pollActiveWork:      offline,
+		pollNotifyCh:        make(chan struct{}, 1),
 	}
 	s.initSidebarTree()
 
@@ -325,6 +347,8 @@ func NewModelSession(nodes []agent.NodeInfo, writeRoots map[string][]string) *Se
 		SidebarWidth:        DefaultSidebarWidth,
 		DetailsWidth:        DefaultDetailsWidth,
 		CloseAction:         CloseActionAsk,
+		RenderMode:          RenderModeGPU,
+		StartupRenderMode:   RenderModeGPU,
 		Theme:               ThemePrefSystem,
 		Density:             DensityPrefAuto,
 		SyncSidebarTree:     false,
@@ -333,6 +357,8 @@ func NewModelSession(nodes []agent.NodeInfo, writeRoots map[string][]string) *Se
 		cancel:              cancel,
 		nowFn:               time.Now,
 		skipPersist:         true,
+		pollVisible:         true,
+		pollNotifyCh:        make(chan struct{}, 1),
 	}
 	s.initSidebarTree()
 	s.noteNodesUpdated()
@@ -354,6 +380,14 @@ func (s *Session) SetWake(fn func()) {
 	s.inboxMu.Lock()
 	s.wakeFn = fn
 	s.inboxMu.Unlock()
+}
+
+// HasPending reports whether background UI updates are waiting to be drained.
+func (s *Session) HasPending() bool {
+	s.inboxMu.Lock()
+	pending := len(s.inbox) > 0
+	s.inboxMu.Unlock()
+	return pending
 }
 
 // DrainPending runs queued background UI updates on the caller's thread.
@@ -552,6 +586,7 @@ func (s *Session) persistSave() {
 		SidebarWidth:        s.SidebarWidth,
 		DetailsWidth:        s.DetailsWidth,
 		CloseAction:         s.CloseAction,
+		RenderMode:          s.RenderMode,
 		SyncSidebarTree:     s.SyncSidebarTree,
 		AutoEnterSingleRoot: boolPtr(s.AutoEnterSingleRoot),
 		Tabs:                savedTabs,
@@ -1562,6 +1597,7 @@ func (s *Session) Paste() bool {
 			} else {
 				s.SetStatus(fmt.Sprintf("已提交 %d 项传输", started), false)
 			}
+			s.syncPollState(true)
 			s.loadActiveListing()
 		}
 	})
@@ -1605,6 +1641,7 @@ func (s *Session) HandleDroppedFiles(paths []string) {
 			} else {
 				s.SetStatus(fmt.Sprintf("正在导入 %d 个文件", len(cleaned)), false)
 			}
+			s.syncPollState(true)
 			s.loadActiveListing()
 		}
 	})
@@ -1760,6 +1797,7 @@ func (s *Session) AnswerConflict(action string) {
 				s.ConflictApplyAll = false
 				s.conflictModalOpen = false
 			}
+			s.syncPollState(true)
 			s.loadActiveListing()
 		}
 	})
@@ -1825,6 +1863,16 @@ func (s *Session) SetDetailsWidth(w float32, persist bool) {
 // SetCloseAction updates the close-window preference immediately and persists it.
 func (s *Session) SetCloseAction(pref CloseActionPref) {
 	s.CloseAction = sanitizeCloseAction(pref)
+	s.persistSave()
+}
+
+// SetRenderMode updates the rendering mode preference immediately and persists it.
+func (s *Session) SetRenderMode(pref RenderModePref) {
+	pref = sanitizeRenderMode(pref)
+	s.RenderMode = pref
+	if s.onRenderModeChange != nil {
+		s.onRenderModeChange(pref)
+	}
 	s.persistSave()
 }
 
@@ -2050,6 +2098,7 @@ func (s *Session) CancelTransfer(id string) {
 			if err != nil {
 				s.SetStatus("取消失败: "+err.Error(), true)
 			}
+			s.syncPollState(true)
 		}
 	})
 }
@@ -2068,6 +2117,7 @@ func (s *Session) ResumeTransfer(id string) {
 			if err != nil {
 				s.SetStatus("恢复失败: "+err.Error(), true)
 			}
+			s.syncPollState(true)
 		}
 	})
 }
@@ -2086,6 +2136,7 @@ func (s *Session) DismissTransfer(id string) {
 			if err != nil {
 				s.SetStatus("移除记录失败: "+err.Error(), true)
 			}
+			s.syncPollState(true)
 		}
 	})
 }
@@ -2102,6 +2153,7 @@ func (s *Session) ClearFinishedTransfers() {
 				return
 			}
 			s.Transfers = remaining
+			s.syncPollState(true)
 		}
 	})
 }
@@ -2122,6 +2174,7 @@ func (s *Session) RefreshAll() {
 				if s.Conn != nil && s.Conn.Mode == agent.ConnAttached {
 					s.Offline = true
 					s.OfflineErr = nodesErr.Error()
+					s.syncPollState(false)
 				}
 				return
 			}
@@ -2148,30 +2201,120 @@ func (s *Session) RefreshAll() {
 				}
 			}
 			s.syncDropTarget()
+			s.recordPollBaseline()
 		}
 	})
 }
 
-// PollTick executes one 1s background poll if window is visible and client is active.
+// PollTick executes one background poll if window is visible and client is active.
+// Unchanged snapshots skip UI wakeups so idle frames do not trigger redraws.
 func (s *Session) PollTick(hidden bool) {
 	if hidden || s.Client == nil {
 		return
 	}
+	s.pollMu.Lock()
+	if s.pollInFlight {
+		s.pollMu.Unlock()
+		return
+	}
+	s.pollInFlight = true
+	startGen := s.pollSnapGen
+	prevSnap := s.pollSnap
+	s.pollMu.Unlock()
+
 	s.pollCount.Add(1)
 	s.launchAsync(func() func() {
+		defer func() {
+			s.pollMu.Lock()
+			s.pollInFlight = false
+			s.pollMu.Unlock()
+		}()
+
 		if err := s.Client.Health(s.ctx); err != nil {
-			return func() {
-				if s.Conn != nil && s.Conn.Mode != agent.ConnEmbedded && s.Conn.Mode != agent.ConnDemo {
-					s.Offline = true
-					s.OfflineErr = err.Error()
+			offlineEligible := s.Conn != nil && s.Conn.Mode != agent.ConnEmbedded && s.Conn.Mode != agent.ConnDemo
+			if !offlineEligible {
+				return nil
+			}
+			errMsg := err.Error()
+			nextSnap := pollSnapshot{
+				valid:      true,
+				offline:    true,
+				offlineErr: errMsg,
+				nodes:      prevSnap.nodes,
+				transfers:  prevSnap.transfers,
+				jobs:       prevSnap.jobs,
+			}
+			s.pollMu.Lock()
+			unchanged := s.pollSnap.valid && s.pollSnapGen == startGen && !s.pollHasHold && samePollSnapshot(s.pollSnap, nextSnap)
+			if !unchanged {
+				s.pollSnap = nextSnap
+				prevActive := s.pollActiveWork
+				s.pollActiveWork = true
+				s.pollMu.Unlock()
+				if !prevActive {
+					s.notifyPoller()
 				}
+			} else {
+				s.pollMu.Unlock()
+			}
+			if unchanged {
+				return nil
+			}
+			return func() {
+				s.Offline = true
+				s.OfflineErr = errMsg
+				s.syncPollState(false)
 			}
 		}
+
 		nodes, _ := s.Client.Nodes(s.ctx)
 		transfers, _ := s.Client.Transfers(s.ctx)
 		jobs, _ := s.Client.Jobs(s.ctx)
+
+		nextSnap := pollSnapshot{
+			valid:     true,
+			offline:   false,
+			nodes:     nodes,
+			transfers: transfers,
+			jobs:      jobs,
+		}
+		if nextSnap.nodes == nil {
+			nextSnap.nodes = prevSnap.nodes
+		}
+		if nextSnap.transfers == nil {
+			nextSnap.transfers = prevSnap.transfers
+		}
+		if nextSnap.jobs == nil {
+			nextSnap.jobs = prevSnap.jobs
+		}
+
+		s.pollMu.Lock()
+		unchanged := s.pollSnap.valid && s.pollSnapGen == startGen && !s.pollHasHold && samePollSnapshot(s.pollSnap, nextSnap)
+		if unchanged {
+			s.pollMu.Unlock()
+			return nil
+		}
+		s.pollSnap = pollSnapshot{
+			valid:     true,
+			offline:   false,
+			nodes:     cloneNodeInfos(nextSnap.nodes),
+			transfers: cloneTransfers(nextSnap.transfers),
+			jobs:      cloneJobs(nextSnap.jobs),
+		}
+		prevActive := s.pollActiveWork
+		nextActive := snapHasActiveWork(nextSnap)
+		s.pollActiveWork = nextActive
+		s.pollMu.Unlock()
+		if prevActive != nextActive {
+			s.notifyPoller()
+		}
+
 		return func() {
 			prevConflicts := s.ActiveConflict() != nil
+			if s.Offline {
+				s.Offline = false
+				s.OfflineErr = ""
+			}
 			if nodes != nil {
 				s.Nodes = nodes
 				s.noteNodesUpdated()
@@ -2186,6 +2329,7 @@ func (s *Session) PollTick(hidden bool) {
 				s.conflictModalOpen = true
 			}
 			s.syncDropTarget()
+			s.syncPollState(false)
 		}
 	})
 }

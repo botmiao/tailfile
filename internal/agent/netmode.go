@@ -51,6 +51,9 @@ func chooseNetMode(ctx context.Context, mode string, probe systemProbe) (netChoi
 	switch mode {
 	case "", netSystem, netAuto:
 	case netTsnet:
+		if !tsnetBuiltIn {
+			return netChoice{}, ErrTsnetUnsupported
+		}
 		return netChoice{Mode: netTsnet, Why: "requested with --net tsnet"}, nil
 	default:
 		return netChoice{}, fmt.Errorf("--net must be system or tsnet (experimental), not %q", mode)
@@ -61,12 +64,18 @@ func chooseNetMode(ctx context.Context, mode string, probe systemProbe) (netChoi
 		if isLocalAPIPermission(err) {
 			return netChoice{}, err
 		}
+		if !tsnetBuiltIn {
+			return netChoice{}, fmt.Errorf("local tailscaled is not reachable (%w); start Tailscale", err)
+		}
 		return netChoice{}, fmt.Errorf("local tailscaled is not reachable (%w); start Tailscale or pass --net tsnet (experimental)", err)
 	}
 	if st == nil || st.BackendState != ipn.Running.String() {
 		state := "unknown"
 		if st != nil && st.BackendState != "" {
 			state = st.BackendState
+		}
+		if !tsnetBuiltIn {
+			return netChoice{}, fmt.Errorf("tailscaled state is %s, not Running (sign in to Tailscale)", state)
 		}
 		return netChoice{}, fmt.Errorf("tailscaled state is %s, not Running (sign in to Tailscale or pass --net tsnet)", state)
 	}

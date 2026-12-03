@@ -109,6 +109,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 
 	case modeGUI:
+		singleInstance := !p.demo && !p.explicitAddr && !p.attachOnly
+		if singleInstance && !gui.AcquireSingleInstance() {
+			return 0
+		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		conn, err := agent.Connect(ctx, agent.ConnectConfig{
@@ -125,7 +129,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		defer conn.Close()
-		singleInstance := !p.demo && !p.explicitAddr && !p.attachOnly
 		return gui.Run(conn, gui.GUIOptions{TokenFile: p.tokenFile}, singleInstance)
 	}
 	return 0
@@ -201,7 +204,7 @@ func parseServiceCLI(args []string, errOut io.Writer) (parsedCLI, error) {
 func registerAgentFlags(fs *flag.FlagSet, cfg *agent.Config, readRaw, writeRaw *string) {
 	fs.StringVar(&cfg.Hostname, "hostname", "", "Tailscale device hostname")
 	fs.StringVar(&cfg.StateDir, "state", "", "State directory")
-	fs.StringVar(&cfg.Net, "net", "system", "Tailnet mode: system (default) or tsnet (experimental)")
+	fs.StringVar(&cfg.Net, "net", "system", "Tailnet mode: system (default) or tsnet (experimental, requires -tags tsnet build)")
 	fs.IntVar(&cfg.Port, "port", 8644, "Tailnet listen port")
 	fs.StringVar(&cfg.LocalAddr, "local", "", "Optional loopback GUI/API listen address (e.g. 127.0.0.1:8645)")
 	fs.StringVar(&cfg.Owner, "owner", "", "Owner login (or TAILFILE_OWNER)")

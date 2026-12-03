@@ -356,19 +356,39 @@ func TestVerifyINV5MobileResponsiveLayoutAndThemes(t *testing.T) {
 func TestVerifyINV6WindowHiddenPausesPolling(t *testing.T) {
 	sess, tt := newDemoTester(t, 1220, 780)
 
-	// Visible: advancing clock by 2.2s should advance pollCount.
-	beforeVisible := sess.PollCount()
+	// Idle visible: advancing 2.2s stays below PollIntervalIdle (5s) so mygo frameIdle=2s can fire.
+	beforeIdle := sess.PollCount()
 	tt.Advance(2200 * time.Millisecond)
 	settleSession(t, sess, tt)
-	if sess.PollCount() <= beforeVisible {
-		t.Fatalf("expected polls while visible, before=%d after=%d", beforeVisible, sess.PollCount())
+	if sess.PollCount() != beforeIdle {
+		t.Fatalf("unexpected idle poll before 5s backoff: before=%d after=%d", beforeIdle, sess.PollCount())
 	}
 
-	// Hidden: advancing clock by 5s MUST make zero polls and leave no pending frames.
+	// Advancing past 5s triggers the idle poll.
+	tt.Advance(3000 * time.Millisecond)
+	settleSession(t, sess, tt)
+	if sess.PollCount() <= beforeIdle {
+		t.Fatalf("expected idle poll after 5s while visible, before=%d after=%d", beforeIdle, sess.PollCount())
+	}
+
+	// Active work drops poll cadence to 1s.
+	sess.Jobs = []agent.Job{{ID: "j-active", Status: "running"}}
+	if got := sess.PollInterval(); got != PollIntervalActive {
+		t.Fatalf("PollInterval while active = %v, want %v", got, PollIntervalActive)
+	}
+	tt.Frame()
+	beforeActive := sess.PollCount()
+	tt.Advance(1100 * time.Millisecond)
+	settleSession(t, sess, tt)
+	if sess.PollCount() <= beforeActive {
+		t.Fatalf("expected 1s poll while active job is running, before=%d after=%d", beforeActive, sess.PollCount())
+	}
+
+	// Hidden: advancing clock by 10s MUST make zero polls and leave no pending frames.
 	tt.SetWindowHidden(true)
 	tt.Frame()
 	beforeHidden := sess.PollCount()
-	tt.Advance(5 * time.Second)
+	tt.Advance(10 * time.Second)
 	if sess.PollCount() != beforeHidden {
 		t.Fatalf("polled while hidden: before=%d after=%d", beforeHidden, sess.PollCount())
 	}
@@ -376,10 +396,10 @@ func TestVerifyINV6WindowHiddenPausesPolling(t *testing.T) {
 		t.Fatal("hidden window kept pending poll frames")
 	}
 
-	// Restored: polling resumes immediately.
+	// Restored: polling resumes at idle cadence.
 	tt.SetWindowHidden(false)
 	tt.Frame()
-	tt.Advance(1100 * time.Millisecond)
+	tt.Advance(5100 * time.Millisecond)
 	settleSession(t, sess, tt)
 	if sess.PollCount() <= beforeHidden {
 		t.Fatalf("polling did not resume after unhide: hidden=%d resumed=%d", beforeHidden, sess.PollCount())
@@ -393,7 +413,7 @@ func TestVerifySettingsHidesAuthKeyOutsideTsnet(t *testing.T) {
 	}
 	settleSession(t, sess, tt)
 
-	for _, want := range []string{"主题外观", "布局密度", "自动", "紧凑", "标准", "宽松", "当前采用标准", "关闭窗口", "每次询问", "最小化到托盘", "直接退出", "目录树", "自动展开左侧目录树到当前文件夹", "单根设备展开时直接显示子目录", "缓存目录", "打开缓存目录", "关闭", "保存"} {
+	for _, want := range []string{"主题外观", "布局密度", "自动", "紧凑", "标准", "宽松", "当前采用标准", "关闭窗口", "每次询问", "最小化到托盘", "直接退出", "渲染模式", "GPU 加速", "软件渲染 (低内存)", "目录树", "自动展开左侧目录树到当前文件夹", "单根设备展开时直接显示子目录", "缓存目录", "打开缓存目录", "关闭", "保存"} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing settings item %q in %v", want, tt.Texts())
 		}
@@ -442,6 +462,22 @@ func TestVerifySettingsHidesAuthKeyOutsideTsnet(t *testing.T) {
 	tt.Frame()
 	if sess.CloseAction != CloseActionAsk {
 		t.Fatalf("clicking Ask in Settings did not apply immediately: close=%q", sess.CloseAction)
+	}
+
+	// Render mode buttons in Settings apply immediately and show restart/reopen guidance when changed.
+	if err := tt.Click("软件渲染 (低内存)"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sess.RenderMode != RenderModeSoftware || !tt.HasText("切换后将在托盘重开窗口或重启应用后生效（完全释放显卡驱动需重启）") {
+		t.Fatalf("clicking software render in Settings failed: mode=%q texts=%v", sess.RenderMode, tt.Texts())
+	}
+	if err := tt.Click("GPU 加速"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sess.RenderMode != RenderModeGPU || tt.HasText("切换后将在托盘重开窗口或重启应用后生效（完全释放显卡驱动需重启）") {
+		t.Fatalf("clicking GPU render in Settings failed: mode=%q texts=%v", sess.RenderMode, tt.Texts())
 	}
 
 	// Density buttons in Settings apply immediately without pressing Save.
